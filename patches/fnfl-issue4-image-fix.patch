@@ -1,0 +1,183 @@
+diff --git a/tools/fnfl-splice-test/fnfl-splice-test.cpp b/tools/fnfl-splice-test/fnfl-splice-test.cpp
+index a2b2397..892c563 100644
+--- a/tools/fnfl-splice-test/fnfl-splice-test.cpp
++++ b/tools/fnfl-splice-test/fnfl-splice-test.cpp
+@@ -192,6 +192,51 @@ int main() {
+     // no records (a new slot, or answers that did not end at end-of-generation): today's behaviour
+     check("no records", held, {}, cat({ p1, a1_ren, u2, a2_gen, u3 }), cat({ p1, a1_ren, u2, a2_gen, u3 }), {});
+ 
++    // issue #4 Bug 2: a splice changes the prompt's length, so the absolute cells the tokenizer computed for the
++    // prompt's images go stale and the read refuses the whole request ("image 7: cell 37769 holds token 25, not the
++    // image token 248056"). The walk must report where it moved the prompt.
++    {
++        std::vector<server_splice_step>  steps;
++        std::vector<server_splice_shift> shifts;
++        const server_answer_same         same_fn = [](const tokens & gen, const tokens & ren) {
++            return text(gen) == text(ren);
++        };
++        // one answer spliced: its 4 re-rendered tokens replaced by the 3 generated ones, delta -1
++        server_splice_answers(held, cat({ p1, a1_ren, u2, a2_gen, u3 }), answers, same_fn, steps, &shifts);
++        const int64_t a1 = static_cast<int64_t>(answers[0].start);
++        const int64_t a2 = static_cast<int64_t>(answers[1].start);
++        bool          ok = shifts.size() == 1 && shifts[0].index == 0 && shifts[0].at == a1 && shifts[0].delta == -1;
++
++        // two answers spliced: the deltas add
++        shifts.clear();
++        steps.clear();
++        server_splice_answers(held, cat({ p1, a1_ren, u2, { 21, 26, 27 }, u3 }), answers, same_fn, steps, &shifts);
++        ok = ok && shifts.size() == 2 && shifts[0].delta == -1 && shifts[1].delta == -1;
++
++        // the caller's rule, checked here so a re-derivation cannot get it wrong: compare each ORIGINAL cell against
++        // each shift's `at` and sum the deltas. Writing `for (s : shifts) if (cell >= s.at) cell += s.delta;` compares
++        // an already-shifted cell against the next shift's original `at` and under-moves by one delta with two splices.
++        const auto moved = [&shifts](int64_t cell) {
++            int64_t move = 0;
++            for (const server_splice_shift & s : shifts) {
++                if (cell >= s.at) {
++                    move += s.delta;
++                }
++            }
++            return cell + move;
++        };
++        ok = ok && moved(a1 - 1) == a1 - 1 && moved(a1) == a1 - 1 && moved(a2) == a2 - 2;
++
++        // nothing spliced: no shifts
++        shifts.clear();
++        steps.clear();
++        server_splice_answers(held, cat({ held, u3 }), answers, same_fn, steps, &shifts);
++        ok = ok && shifts.empty();
++
++        std::printf("%s BG2 reports where a splice moved the prompt's images (issue #4)\n", ok ? "PASS" : "FAIL");
++        n_fail += ok ? 0 : 1;
++    }
++
+     // the slot's tokens truncated inside the second answer: its record goes, the first stays
+     {
+         std::vector<server_answer> kept = answers;
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index f288354..e32be2c 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -244,7 +244,10 @@ struct server_chat_params {
+ const char * get_media_marker();
+ 
+ // VIS1 Stage B: images a request at most (fn/vision's limits; more is a 400)
+-constexpr int32_t max_request_images   = 8;
++// 16, not the reference's 8: an agent turn is one user upload plus its tool screenshots, and a client that batches
++// its tool results sends them in one request (measured on ours: 400s from pi turns carrying 9+ screenshots). The
++// request body limit below scales with this constant.
++constexpr int32_t max_request_images   = 16;
+ // VIS1 Stage B: the request body limit with --mmproj (the ticket's "about 213 MB": eight 20 MB images in base64,
+ // 8 x 26,666,668 bytes, plus 8 MiB for the rest of the request); without it httplib's default (100 MB) stands
+ constexpr size_t  max_image_body_bytes = size_t(max_request_images) * ((20000000 + 2) / 3 * 4) + 8 * 1024 * 1024;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index de541d3..f48f671 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1177,8 +1177,9 @@ private:
+                 return false;
+             }
+         };
+-        std::vector<server_splice_step> steps;
+-        const llama_tokens              out = server_splice_answers(held, next, slot.answers, same, steps);
++        std::vector<server_splice_step>  steps;
++        std::vector<server_splice_shift> shifts;
++        const llama_tokens              out = server_splice_answers(held, next, slot.answers, same, steps, &shifts);
+         for (const server_splice_step & st : steps) {
+             const server_answer & a    = slot.answers[st.index];
+             std::string           what = "the prompt's copy differs from it; not spliced";
+@@ -1197,9 +1198,42 @@ private:
+         SLT_INF(slot, "BG2: %zu of %zu recorded answers reached; the prompt (%zu -> %zu tokens) %s at %zu of %zu\n",
+                 steps.size(), slot.answers.size(), next.size(), out.size(),
+                 lcp_out >= held.size() ? "extends the slot" : "leaves the slot", lcp_out, held.size());
++        if (!shifts.empty() && !task.images.empty()) {
++            // task.tokens is about to be replaced by `out`, so every cell into the prompt moves with it. Each shift is
++            // stated against the ORIGINAL cell, so compare before adding and sum the deltas.
++            for (auto & im : task.images) {
++                const int64_t cell = im.first;
++                int64_t       move = 0;
++                for (const server_splice_shift & sh : shifts) {
++                    if (cell >= sh.at) {
++                        move += sh.delta;
++                    }
++                }
++                im.first = cell + move;
++            }
++            SLT_INF(slot, "BG2: %zu splice(s) moved the prompt's %zu image(s); first image now at cell %lld\n",
++                    shifts.size(), task.images.size(),
++                    task.images.empty() ? -1LL : static_cast<long long>(task.images.front().first));
++        }
+         if (out != next) {
+             task.tokens = server_tokens(out);
+         }
++        // issue #4's alternative guard, kept as a check rather than as a skip: skipping an answer that starts before the
++        // first image would give up the splice's prefill saving on every turn that carries an image, and a re-prefill is
++        // exactly the pool and time the checkpoint exists to save. So the saving stays, and the cells the tokenizer
++        // computed are verified against `out` here: any path that renumbers the prompt without reporting it lands in the
++        // log instead of failing later at the read's validation with "holds token N, not the image token".
++        for (const auto & im : task.images) {
++            const int64_t cell = im.first;
++            if (cell < 0 || cell >= static_cast<int64_t>(out.size()) ||
++                out[static_cast<size_t>(cell)] != fnfl_image_token()) {
++                SLT_ERR(slot, "BG2: after %zu splice(s) the prompt has %zu tokens and image %lld's cell %lld %s\n",
++                        shifts.size(), out.size(), static_cast<long long>(&im - task.images.data()),
++                        static_cast<long long>(cell),
++                        cell < 0 || cell >= static_cast<int64_t>(out.size()) ? "is past the prompt"
++                                                                             : "does not hold the image token");
++            }
++        }
+     }
+ 
+     // BG2: the slot's answer ended at end-of-generation: record it for the following turns' splices
+diff --git a/tools/server/server-splice.cpp b/tools/server/server-splice.cpp
+index cff32e9..e9f410a 100644
+--- a/tools/server/server-splice.cpp
++++ b/tools/server/server-splice.cpp
+@@ -21,7 +21,8 @@ std::vector<int32_t> server_splice_answers(const std::vector<int32_t> &       he
+                                            const std::vector<int32_t> &       next,
+                                            const std::vector<server_answer> & answers,
+                                            const server_answer_same &         same,
+-                                           std::vector<server_splice_step> &  steps) {
++                                           std::vector<server_splice_step> &  steps,
++                                           std::vector<server_splice_shift> * shifts) {
+     std::vector<int32_t> out = next;
+     size_t               lcp = server_common_prefix(held, out);
+     for (size_t i = 0; i < answers.size(); ++i) {
+@@ -57,6 +58,11 @@ std::vector<int32_t> server_splice_answers(const std::vector<int32_t> &       he
+         std::vector<int32_t> spliced(out.begin(), out.begin() + a.start);
+         spliced.insert(spliced.end(), gen.begin(), gen.end());
+         spliced.insert(spliced.end(), e, out.end());
++        if (shifts != nullptr) {
++            // stated against the cells `next` and `held` share, so several splices add up instead of compounding
++            shifts->push_back(
++                { i, static_cast<int64_t>(a.start), static_cast<int64_t>(spliced.size()) - static_cast<int64_t>(out.size()) });
++        }
+         out        = std::move(spliced);
+         lcp        = server_common_prefix(held, out, a.start);
+         st.spliced = true;
+diff --git a/tools/server/server-splice.h b/tools/server/server-splice.h
+index fe5eae3..c25e0d4 100644
+--- a/tools/server/server-splice.h
++++ b/tools/server/server-splice.h
+@@ -28,6 +28,14 @@ struct server_splice_step {
+ // whether the prompt's copy of an answer (ren) is the generated one (gen) in substance
+ using server_answer_same = std::function<bool(const std::vector<int32_t> & gen, const std::vector<int32_t> & ren)>;
+ 
++// where a splice moved the prompt's images: an image at or after cell `at` moves by `delta`. Every shift is stated
++// against the prompt's ORIGINAL cells, so a caller compares each cell before adding anything and sums the deltas.
++struct server_splice_shift {
++    size_t  index = 0;
++    int64_t at    = 0;
++    int64_t delta = 0;
++};
++
+ // the slot keeps its first n tokens: drop the answers it no longer holds whole
+ void server_answers_keep_first(std::vector<server_answer> & answers, size_t n);
+ 
+@@ -42,4 +50,5 @@ std::vector<int32_t> server_splice_answers(const std::vector<int32_t> &       he
+                                            const std::vector<int32_t> &       next,
+                                            const std::vector<server_answer> & answers,
+                                            const server_answer_same &         same,
+-                                           std::vector<server_splice_step> &  steps);
++                                           std::vector<server_splice_step> &  steps,
++                                           std::vector<server_splice_shift> * shifts = nullptr);

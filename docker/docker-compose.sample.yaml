@@ -1,0 +1,48 @@
+# Our service, trimmed to one engine. Paths are ours (/models is a bind mount of the models tree);
+# change the three model paths and the published port before using this anywhere else.
+#
+# This is the launch line running today: fnfl:0.5.0-steamer.6, host encoder on at 8 threads, the
+# profile-repaired abliterated shard. To run the shape this fork was validated at, use image
+# :0.5.0-steamer.9 and add
+#   - "--fnfl-vision-host-weights"
+#   - "f16"
+# which halves the pinned host weights -- see docs/fnfl/host-vision.md.
+services:
+  fnfl:
+    image: fnfl:0.5.0-steamer.6
+    restart: unless-stopped
+    ports:
+      - "8190:8080"          # the server listens on 8080 inside the box, we publish 8190
+    env_file: .env
+    volumes:
+      - /srv/models:/models:ro
+    command:
+      - "./build-fnfl/bin/llama-server"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "--model"
+      - "/models/ABLIT-IQ3_XXS_repaired/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_XXS-00001-of-00002.gguf"
+      - "-md"
+      - "/models/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
+      - "--fnfl-draft-subset"
+      - "/work/models/draft-vocab-qwen3.8-flash-next.txt"
+      - "-np"
+      - "3"
+      - "-c"
+      - "344064"
+      - "--jinja"
+      - "--mmproj"
+      - "/models/ABLIT-IQ3_XXS/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+      - "--fnfl-spec-d"
+      - "2"
+      - "--fnfl-draft-attention"
+      - "sparse"
+      - "--fnfl-ple-table"
+      - "lazy"
+      - "--temp"
+      - "1.0"
+      - "--fnfl-vision-host"
+      - "--fnfl-vision-host-threads"
+      - "8"

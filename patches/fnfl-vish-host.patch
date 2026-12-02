@@ -1,0 +1,3152 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index d7dbd1b..50ab674 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4352,6 +4352,67 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.fnfl.expert_reserve_mib = value;
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    // FNFL (VISH): the projector's encoder on the host's CPU instead of the cards
++    add_opt(common_arg(
++        {"--fnfl-vision-host"},
++        "FNFL: encode images with the host's CPU (imported ggml graphs, fn/borrowed/ggml/bridge.h) instead of the cards: "
++        "the projector's weight and work classes move to pinned host memory, about 0.69 GiB a card (about 4 KV "
++        "pages) back to the pool. Costs about 2 s for a 640x480 image and 26 s for a 1080p one on 8 cores "
++        "(default: off)",
++        [](common_params & params) { params.fnfl.vision_host = true; }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--fnfl-vision-host-threads"}, "N",
++        "FNFL: worker threads a host image encode uses (--fnfl-vision-host; default: 8; 16 logical threads "
++        "measured 7% better than 8 physical ones on an 8-core box)",
++        [](common_params & params, int value) {
++            if (value < 1 || value > 64) {
++                throw std::invalid_argument("--fnfl-vision-host-threads is 1..64");
++            }
++            params.fnfl.vision_host_threads = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--fnfl-vision-host-slice"}, "N",
++        "FNFL: encoder blocks a host image encode finishes per read step (--fnfl-vision-host; default: 1 = one "
++        "step per block, so the other slots advance between them; N at or above the block count does the whole "
++        "every other slot waits through it -- about 1 s a block at 1080p)\n"
++        "[27 blocks on the current projector profile]",
++        [](common_params & params, int value) {
++            if (value < 1 || value > 64) {
++                throw std::invalid_argument("--fnfl-vision-host-slice is 1..64");
++            }
++            params.fnfl.vision_host_slice = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--fnfl-vision-host-cpus"}, "N",
++        "FNFL: confine the host image encoder to N cores (--fnfl-vision-host; default: 0 = unset, the encoding "
++        "thread goes wherever the OS puts it). Chosen distinct-physical-first from /sys/devices/system/cpu "
++        "topology and intersected with this process's own cpu mask, applied with sched_setaffinity on the thread "
++        "running the encode and restored when it returns: the OpenMP team inherits that mask, and the engine's "
++        "queue worker must not stay pinned between images. The engine logs the mask it observed while confined, "
++        "because the OpenMP runtime reads OMP_PLACES at library init and will not honour one set later",
++        [](common_params & params, int value) {
++            if (value < 0 || value > 64) {
++                throw std::invalid_argument("--fnfl-vision-host-cpus is 0..64");
++            }
++            params.fnfl.vision_host_cpus = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--fnfl-vision-host-weights"}, "f32|f16",
++        "FNFL: the width of the weights a host image encode multiplies (--fnfl-vision-host; default: f32). f16 "
++        "keeps the projector's big arrays half-width and dots them against the same F32 activations, halving the "
++        "pinned encoder set -- about 1,707 MiB to about 853 MiB on this model",
++        [](common_params & params, const std::string & value) {
++            if (value == "f16") {
++                params.fnfl.vision_host_f16 = true;
++            } else if (value != "f32") {
++                throw std::invalid_argument("--fnfl-vision-host-weights is f32 or f16");
++            }
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+     // FNFL (SP2): the proposal count and the draft attention switch
+     add_opt(common_arg(
+         {"--fnfl-spec-d"}, "N",
+diff --git a/common/common.h b/common/common.h
+index 5a555e7..660898d 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -461,6 +461,16 @@ struct common_params_fnfl {
+     int32_t              expert_cpu      = -1;   // ME1: the CPU expert workers (-1: physical cores less one)
+     bool                 cached_tp       = false; // ME1: the two cards with the routed experts from the cache
+     bool                 kv_host         = false; // ME1: the host-backed KV tier (with single_card)
++    // VISH: the projector's encoder on the host's CPU rather than the cards (--fnfl-vision-host), and the worker
++    // threads a host encode uses (--fnfl-vision-host-threads N). Placement is decided during the load, so this
++    // travels the same three-leg road as kv_host: here, into lp.config in server-context.cpp, and from
++    // fnfl_config through load_params to model::host_class. A field missing from any leg is a flag that parses
++    // and then does nothing.
++    bool                 vision_host = false;
++    int32_t              vision_host_threads = 8;
++    int32_t              vision_host_slice = 1;   // encoder blocks one host read step may finish
++    int32_t              vision_host_cpus  = 0;   // cores to confine host encode to (0: wherever they land)
++    bool                 vision_host_f16   = false;  // encode from the half-width weights: half the pinned set
+     int32_t              device_cap_mib  = -1;    // ME1: a ceiling on the device's whole use (-1: none)
+     std::string          expert_profile;          // ME2: the expert cache's boot ranking (a STRP file)
+     std::string          expert_profile_save;     // ME2: where the cache saves its learned ranking
+diff --git a/fn/CMakeLists.txt b/fn/CMakeLists.txt
+index 31a711f..7e22ded 100644
+--- a/fn/CMakeLists.txt
++++ b/fn/CMakeLists.txt
+@@ -751,9 +751,38 @@ add_library(fnfl-vision-cpu STATIC
+     vision/sizes.cpp
+     vision/sizes.h
+     vision/weights.cpp
+-    vision/weights.h)
++    vision/weights.h
++    # VISH: the projector on the host's CPU. bridge.cpp is the only file in the fork that knows the imported ggml
++    # exists - it lives under fn/borrowed/, which is where check-includes.py lets a ggml header be - and it names
++    # nothing but fng_* entry points. host_vision.cpp builds the graphs; host_weights.cpp widens (or narrows) the
++    # BF16 weights to the width the graphs multiply; host_affinity.cpp is --fnfl-vision-host-cpus.
++    borrowed/ggml/bridge.cpp
++    borrowed/ggml/bridge.h
++    borrowed/ggml/fng_prefix.h
++    vision/host_affinity.cpp
++    vision/host_affinity.h
++    vision/host_vision.cpp
++    vision/host_vision.h
++    vision/host_encode.h
++    vision/host_weights.cpp)
+ fnfl_target_flags(fnfl-vision-cpu)
+ target_include_directories(fnfl-vision-cpu SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/vendor)
++# VISH: the imported ggml - upstream at 0f72a86 (ggml 1.1.1), CPU-only, static, then renamed with
++# `objcopy --prefix-symbols=fng_`. Prefixing is not hygiene, it is the collision: the vendored ggml the rest of
++# the fork statically links exports 451 ggml_*/gguf_* names, 341 of them shared with this version, including
++# ggml_init and ggml_new_tensor_2d, and ggml_tensor's layout differs between 0.24.0 and 1.1.1, so a mis-bound
++# call is memory corruption rather than a link error. The build stage fails if any unprefixed definition
++# survives; libllama never imports these names dynamically, so the two versions coexist in one binary.
++# gomp: ggml-cpu's static archive is built with OpenMP and the runtime image carries libgomp1.
++set(FNFL_GGML_DIR "/work/fnflggml" CACHE PATH "imported ggml: include/ plus lib/libggml*.a (VISH, --fnfl-vision-host)")
++foreach(_fnfl_ggml libggml.a libggml-cpu.a libggml-base.a)
++    if (NOT EXISTS "${FNFL_GGML_DIR}/lib/${_fnfl_ggml}")
++        message(FATAL_ERROR "FNFL: FNFL_GGML_DIR=${FNFL_GGML_DIR} has no lib/${_fnfl_ggml}: build the pinned ggml and prefix it (the Dockerfile's ggml stage)")
++    endif()
++endforeach()
++target_include_directories(fnfl-vision-cpu SYSTEM PRIVATE ${FNFL_GGML_DIR}/include)
++target_link_libraries(fnfl-vision-cpu PUBLIC ${FNFL_GGML_DIR}/lib/libggml.a ${FNFL_GGML_DIR}/lib/libggml-cpu.a
++                                             ${FNFL_GGML_DIR}/lib/libggml-base.a gomp)
+ target_link_libraries(fnfl-vision-cpu PUBLIC fnfl-borrowed)
+ add_dependencies(fnfl-vision-cpu fnfl-check-includes)
+ 
+@@ -785,6 +814,20 @@ fnfl_target_flags(fnfl-vision-test)
+ target_link_libraries(fnfl-vision-test PRIVATE fnfl-vision Threads::Threads)
+ add_dependencies(fnfl-vision-test fnfl-check-includes)
+ 
++# VISH: fnfl-host-vision-test is the host projector's own gate. It compares the imported ggml's graphs with
++# fn/vision/vision_ref.cpp's FP64 oracle stage by stage, and compares the block-range chain that
++# vision_service::advance_host really runs (patch embed, three ranges through the residual, merger) with the
++# whole-encoder graph whose oracle parity is proven. Host-only, no CUDA. It needs the projector file, which is
++# not in the image, so the build stage only compiles it and it is run inside the container with /models
++# mounted after a restart - the fnfl-splice-test precedent.
++add_executable(fnfl-host-vision-test
++    tools/fnfl_host_vision.cpp
++    vision/vision_ref.cpp
++    vision/vision_ref.h)
++fnfl_target_flags(fnfl-host-vision-test)
++target_link_libraries(fnfl-host-vision-test PRIVATE fnfl-vision-cpu Threads::Threads)
++add_dependencies(fnfl-host-vision-test fnfl-check-includes)
++
+ add_executable(fnfl-vision-host
+     borrowed/image_decode.cpp
+     runtime/image_rows.cpp
+diff --git a/fn/borrowed/ggml/bridge.cpp b/fn/borrowed/ggml/bridge.cpp
+new file mode 100644
+index 0000000..cfe7d85
+--- /dev/null
++++ b/fn/borrowed/ggml/bridge.cpp
+@@ -0,0 +1,503 @@
++// fng_graph.cpp - the bridge. Compile with -fvisibility=hidden, link with the objcopy-prefixed ggml
++// archives, and include fng_prefix.h FIRST so the declarations in ggml.h are renamed too.
++
++#include "fn/borrowed/ggml/fng_prefix.h"
++
++#include "fnflggml/ggml.h"
++#include "fnflggml/ggml-alloc.h"
++#include "fnflggml/ggml-backend.h"
++#include "fnflggml/ggml-cpu.h"
++
++#include "fn/borrowed/ggml/bridge.h"
++
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <new>
++#include <tuple>
++
++// The mirror enums in fng_graph.h are a convenience, not an assumption: if ggml renumbers a type or a
++// rope mode, this file stops compiling instead of producing a subtly wrong encoder.
++static_assert(FNG_T_F32  == (int)GGML_TYPE_F32,  "fng_type.F32 drifted from ggml_type");
++static_assert(FNG_T_F16  == (int)GGML_TYPE_F16,  "fng_type.F16 drifted from ggml_type");
++static_assert(FNG_T_BF16 == (int)GGML_TYPE_BF16, "fng_type.BF16 drifted from ggml_type");
++static_assert(FNG_ROPE_VISION == GGML_ROPE_TYPE_VISION, "fng_rope_mode.VISION drifted from ggml.h");
++static_assert(GGML_MROPE_SECTIONS == 4, "ggml_rope_multi section count changed");
++
++// The handle structs live at global scope because fng_graph.h forward-declares them there
++// (`typedef struct fng_enc_s * fng_enc_t`). Defining them inside an anonymous namespace makes them a
++// different type from the one the header names, which is a compile error here and a mystery elsewhere.
++struct fng_enc_s {
++    ggml_backend_t        be;
++    struct ggml_context * wctx;      // no_alloc; holds weight tensor structs for the encoder's lifetime
++    // Weight tensor structs, keyed by (data, shape, type, rank) rather than allocated per graph that
++    // uses them. A range graph is rebuilt whenever a new image geometry arrives, and each rebuild used
++    // to claim a fresh copy of every weight tensor here: ~360 per image, against an arena sized for
++    // 1024, and a ggml context frees whole, so evicting a graph from the vision cache could never give
++    // them back -- the engine aborted after a handful of encodes with GGML_ASSERT(obj_new). Keying makes
++    // the count a property of the model profile (~250 weights) instead of of how many images were served.
++    std::map<std::tuple<const void *, int64_t, int64_t, int, int>, struct ggml_tensor *> wtensors;
++    int                   threads;
++    char                  err[256];
++};
++
++struct fng_g_s {
++    fng_enc_t               e;
++    struct ggml_context *   gctx;    // no_alloc; nodes only, buffers come from the allocator below
++    struct ggml_cgraph *    gf;
++    ggml_gallocr_t          ar;
++    struct ggml_tensor *    out;
++    size_t                  bytes;
++    bool                    finished;
++};
++
++namespace {
++
++void set_err(fng_enc_t e, const char * what) {
++    if (!e) {
++        return;
++    }
++    std::snprintf(e->err, sizeof(e->err), "%s", what ? what : "unknown");
++}
++
++// ggml_init takes its params by value; C++17 has no designated initializers, so fill a local.
++struct ggml_context * init_ctx(size_t bytes) {
++    struct ggml_init_params p;
++    p.mem_size   = bytes;
++    p.mem_buffer = nullptr;
++    p.no_alloc   = true;             // weight tensors alias caller memory; node buffers come from gallocr
++    return ggml_init(p);
++}
++
++// One tensor struct per distinct weight, not per graph that uses it. The tensors alias caller memory,
++// ggml ops accept operands from any context (this is how a llama.cpp model's weight context feeds a
++// separate graph context), and wctx is only ever released whole at fng_enc_destroy.
++struct ggml_tensor * w_memo(struct fng_enc_s * e, enum ggml_type type, int64_t ne0, int64_t ne1,
++                            int rank, const void * data, const char * name) {
++    auto k = std::make_tuple(data, ne0, ne1, (int) type, rank);
++    auto hit = e->wtensors.find(k);
++    if (hit != e->wtensors.end()) {
++        return hit->second;
++    }
++    struct ggml_tensor * t = rank == 1 ? ggml_new_tensor_1d(e->wctx, type, ne0)
++                                       : ggml_new_tensor_2d(e->wctx, type, ne0, ne1);
++    if (!t) {
++        set_err(e, "w_memo: weight arena exhausted (grow it in fng_enc_create)");
++        return nullptr;
++    }
++    t->data = const_cast<void *>(data);
++    if (name) {
++        ggml_set_name(t, name);
++    }
++    e->wtensors.emplace(k, t);
++    return t;
++}
++
++} // namespace
++
++fng_enc_t fng_enc_create(int threads) {
++    fng_enc_s * e = new (std::nothrow) fng_enc_s();
++    if (!e) {
++        return nullptr;
++    }
++    // Not memset(e, 0, sizeof(*e)): fng_enc_s now owns a std::map, and a map is not a POD --
++    // zeroing its internals leaves a tree whose root looks valid but isn't, so the first find()
++    // segfaults before anything is printed. Assign the plain fields instead.
++    e->be = nullptr;
++    e->wctx = nullptr;
++    e->threads = threads;
++    std::memset(e->err, 0, sizeof(e->err));
++
++    e->be = ggml_backend_cpu_init();
++    if (!e->be) {
++        delete e;
++        return nullptr;
++    }
++    if (threads > 0) {
++        ggml_backend_cpu_set_n_threads(e->be, threads);
++    }
++
++    // Weight tensors: ~250 for a 27-block encoder with merger; 1024 leaves room for a bigger profile
++    // without a silent overflow, and no_alloc means this is tensor bookkeeping, not weight bytes.
++    e->wctx = init_ctx(ggml_tensor_overhead() * 1024 + 4096);
++    if (!e->wctx) {
++        ggml_backend_free(e->be);
++        delete e;
++        return nullptr;
++    }
++    return e;
++}
++
++void fng_enc_destroy(fng_enc_t e) {
++    if (!e) {
++        return;
++    }
++    if (e->wctx) {
++        ggml_free(e->wctx);
++    }
++    if (e->be) {
++        ggml_backend_free(e->be);
++    }
++    delete e;
++}
++
++const char * fng_enc_error(fng_enc_t e) {
++    return e ? e->err : "no encoder";
++}
++
++fng_t fng_w1d(fng_enc_t e, int type, int64_t ne0, const void * data, const char * name) {
++    if (!e || !e->wctx || !data) {
++        set_err(e, "fng_w1d: null encoder or data");
++        return nullptr;
++    }
++    return (fng_t) w_memo(e, (enum ggml_type) type, ne0, 1, 1, data, name);
++}
++
++fng_t fng_w2d(fng_enc_t e, int type, int64_t ne0, int64_t ne1, const void * data, const char * name) {
++    if (!e || !e->wctx || !data) {
++        set_err(e, "fng_w2d: null encoder or data");
++        return nullptr;
++    }
++    return (fng_t) w_memo(e, (enum ggml_type) type, ne0, ne1, 2, data, name);
++}
++
++fng_g_t fng_g_begin(fng_enc_t e, int max_nodes) {
++    if (!e || max_nodes <= 0) {
++        set_err(e, "fng_g_begin: bad arguments");
++        return nullptr;
++    }
++    fng_g_s * g = new (std::nothrow) fng_g_s();
++    if (!g) {
++        set_err(e, "fng_g_begin: out of memory");
++        return nullptr;
++    }
++    g->e = e;
++
++    // Nodes cost ggml_tensor_overhead each; the cgraph itself is what ggml_graph_overhead_custom sizes.
++    g->gctx = init_ctx(ggml_graph_overhead_custom((size_t)max_nodes, false) +
++                       ggml_tensor_overhead() * (size_t)max_nodes * 2 + 4096);
++    if (!g->gctx) {
++        set_err(e, "fng_g_begin: graph context allocation failed");
++        delete g;
++        return nullptr;
++    }
++    g->gf = ggml_new_graph_custom(g->gctx, (size_t)max_nodes, false);   // this tree: no ggml_graph_new
++    if (!g->gf) {
++        set_err(e, "fng_g_begin: ggml_new_graph_custom failed");
++        ggml_free(g->gctx);
++        delete g;
++        return nullptr;
++    }
++    g->ar = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
++    if (!g->ar) {
++        set_err(e, "fng_g_begin: ggml_gallocr_new failed");
++        ggml_free(g->gctx);
++        delete g;
++        return nullptr;
++    }
++    return g;
++}
++
++void fng_g_destroy(fng_g_t g) {
++    if (!g) {
++        return;
++    }
++    if (g->ar) {
++        ggml_gallocr_free(g->ar);
++    }
++    if (g->gctx) {
++        ggml_free(g->gctx);     // node structs; buffer assignments are the allocator's to release
++    }
++    delete g;
++}
++
++fng_t fng_g_inp2d(fng_g_t g, int type, int64_t ne0, int64_t ne1, const void * data) {
++    if (!g || !g->gctx || !data || g->finished) {
++        set_err(g ? g->e : nullptr, "fng_g_inp2d: bad state");
++        return nullptr;
++    }
++    struct ggml_tensor * t = ggml_new_tensor_2d(g->gctx, (enum ggml_type)type, ne0, ne1);
++    if (!t) {
++        set_err(g->e, "fng_g_inp2d: graph context exhausted (raise max_nodes)");
++        return nullptr;
++    }
++    t->data = const_cast<void *>(data);
++    ggml_set_input(t);          // a leaf with memory already: the allocator must not claim it
++    return (fng_t)t;
++}
++
++fng_t fng_g_inp3d(fng_g_t g, int type, int64_t ne0, int64_t ne1, int64_t ne2, const void * data) {
++    if (!g || !g->gctx || !data || g->finished) {
++        set_err(g ? g->e : nullptr, "fng_g_inp3d: bad state");
++        return nullptr;
++    }
++    struct ggml_tensor * t = ggml_new_tensor_3d(g->gctx, (enum ggml_type)type, ne0, ne1, ne2);
++    if (!t) {
++        set_err(g->e, "fng_g_inp3d: graph context exhausted");
++        return nullptr;
++    }
++    t->data = const_cast<void *>(data);
++    ggml_set_input(t);
++    return (fng_t)t;
++}
++
++fng_t fng_g_inp1di(fng_g_t g, const int32_t * data, int64_t n) {
++    if (!g || !g->gctx || !data || g->finished) {
++        set_err(g ? g->e : nullptr, "fng_g_inp1di: bad state");
++        return nullptr;
++    }
++    struct ggml_tensor * t = ggml_new_tensor_1d(g->gctx, GGML_TYPE_I32, n);
++    if (!t) {
++        set_err(g->e, "fng_g_inp1di: graph context exhausted");
++        return nullptr;
++    }
++    t->data = const_cast<int32_t *>(data);
++    ggml_set_input(t);
++    return (fng_t)t;
++}
++
++fng_t fng_a2d(fng_g_t g, int64_t ne0, int64_t ne1) {
++    if (!g || !g->gctx || g->finished) {
++        set_err(g ? g->e : nullptr, "fng_a2d: bad state");
++        return nullptr;
++    }
++    struct ggml_tensor * t = ggml_new_tensor_2d(g->gctx, GGML_TYPE_F32, ne0, ne1);
++    if (!t) {
++        set_err(g->e, "fng_a2d: graph context exhausted (raise max_nodes)");
++    }
++    return (fng_t)t;
++}
++
++fng_t fng_a4d(fng_g_t g, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3) {
++    if (!g || !g->gctx || g->finished) {
++        set_err(g ? g->e : nullptr, "fng_a4d: bad state");
++        return nullptr;
++    }
++    struct ggml_tensor * t = ggml_new_tensor_4d(g->gctx, GGML_TYPE_F32, ne0, ne1, ne2, ne3);
++    if (!t) {
++        set_err(g->e, "fng_a4d: graph context exhausted (raise max_nodes)");
++    }
++    return (fng_t)t;
++}
++
++/* ---- ops, each annotated with the upstream prototype it wraps (from /tmp/llama.cpp at 0f72a86) ---- */
++//
++//  ggml_mul_mat          ggml.h:1321  (ctx, a, b)                        - C = a^T * b, [a.ne0, b.ne1]
++//  ggml_add              ggml.h:744   (ctx, a, b)
++//  ggml_norm             ggml.h:1218  (ctx, a, eps)                      - LayerNorm over ne0
++//  ggml_unary            ggml.h:2384  (ctx, a, op)
++//  ggml_soft_max_ext     ggml.h:1642  (ctx, a, mask, scale, max_bias)
++//  ggml_flash_attn_ext   ggml.h:2275  (ctx, q, k, v, mask, scale, max_bias, logit_softcap)
++//  ggml_rope_multi       ggml.h:1766  (ctx, a, b, c, n_dims, sections[4], mode, n_ctx_orig,
++//                                      freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow)
++//  ggml_permute          ggml.h:1561  (ctx, a, axis0, axis1, axis2, axis3)
++//  ggml_view_4d          ggml.h:1549  (ctx, a, ne0..ne3, nb1, nb2, nb3, offset)
++//  ggml_reshape_4d       ggml.h:1516  (ctx, a, ne0..ne3)
++//  ggml_reshape_2d       ggml.h:~1508 (ctx, a, ne0, ne1)
++//  ggml_cont             ggml.h:1456  (ctx, a)
++//  ggml_cast             ggml.h:1450  (ctx, a, type)
++//  ggml_scale            ggml.h:1371  (ctx, a, s)
++//  ggml_get_rows         ggml.h:1579  (ctx, a /*data*/, b /*row indices*/)
++
++#define OP(g) if (!(g) || !(g)->gctx || (g)->finished) { set_err((g) ? (g)->e : nullptr, "op after fng_g_finish or null graph"); return nullptr; }
++
++fng_t fng_mul_mat(fng_g_t g, fng_t w, fng_t x) {
++    OP(g)
++    return (fng_t)ggml_mul_mat(g->gctx, (struct ggml_tensor *)w, (struct ggml_tensor *)x);
++}
++
++fng_t fng_mul(fng_g_t g, fng_t a, fng_t b) {
++    OP(g)
++    return (fng_t)ggml_mul(g->gctx, (struct ggml_tensor *)a, (struct ggml_tensor *)b);
++}
++
++fng_t fng_sub(fng_g_t g, fng_t a, fng_t b) {
++    OP(g)
++    return (fng_t)ggml_sub(g->gctx, (struct ggml_tensor *)a, (struct ggml_tensor *)b);
++}
++
++fng_t fng_cpy(fng_g_t g, fng_t src, fng_t dst_view) {
++    OP(g)
++    // ggml_cpy(ctx, src, dst): dst receives src; dst may be a strided view, which is how the rope
++    // halves get written back into a single [72, 16, P] head tensor.
++    return (fng_t)ggml_cpy(g->gctx, (struct ggml_tensor *)src, (struct ggml_tensor *)dst_view);
++}
++
++fng_t fng_concat(fng_g_t g, fng_t a, fng_t b, int dim) {
++    OP(g)
++    return (fng_t)ggml_concat(g->gctx, (struct ggml_tensor *)a, (struct ggml_tensor *)b, dim);
++}
++
++fng_t fng_add(fng_g_t g, fng_t a, fng_t b) {
++    OP(g)
++    return (fng_t)ggml_add(g->gctx, (struct ggml_tensor *)a, (struct ggml_tensor *)b);
++}
++
++fng_t fng_norm(fng_g_t g, fng_t a, float eps) {
++    OP(g)
++    return (fng_t)ggml_norm(g->gctx, (struct ggml_tensor *)a, eps);
++}
++
++fng_t fng_gelu(fng_g_t g, fng_t a) {
++    OP(g)
++    // FNFL's oracle is the tanh approximation (fn/vision/vision_ref.cpp uses tanh). Which ggml unary op
++    // that is in this tree is asserted at the bottom of this file, not assumed.
++    return (fng_t)ggml_unary(g->gctx, (struct ggml_tensor *)a, FNG_GGML_GELU_OP);
++}
++
++fng_t fng_soft_max(fng_g_t g, fng_t a, float scale) {
++    OP(g)
++    // mask NULL, max_bias 0: vision attention is non-causal and unmasked (vision_ref.cpp::attention).
++    return (fng_t)ggml_soft_max_ext(g->gctx, (struct ggml_tensor *)a, nullptr, scale, 0.0f);
++}
++
++fng_t fng_flash_attn(fng_g_t g, fng_t q, fng_t k, fng_t v, float scale) {
++    OP(g)
++    // max_bias 0 and logit_softcap 0 are "off" for this path - asserted by the parity gate, not trusted.
++    return (fng_t)ggml_flash_attn_ext(g->gctx, (struct ggml_tensor *)q, (struct ggml_tensor *)k,
++                                     (struct ggml_tensor *)v, nullptr, scale, 0.0f, 0.0f);
++}
++
++fng_t fng_rope_multi(fng_g_t g, fng_t a, fng_t pos, int n_dims,
++                     int s0, int s1, int s2, int s3, int mode, float freq_base) {
++    OP(g)
++    int sections[GGML_MROPE_SECTIONS] = { s0, s1, s2, s3 };
++    // b = positions (4 per position: row, col, then two zero blocks), c = longrope caches (unused here).
++    // n_ctx_orig, ext_factor, beta_* are yarn/longrope knobs the vision mode ignores; freq_scale 1 and
++    // attn_factor 1 keep the transform pure. theta math cross-checked against ggml.h:1701-1703:
++    // pow(freq_base, -2*i/n_dims) with n_dims = 36 is exactly FNFL's pow(10000, -k/18).
++    return (fng_t)ggml_rope_multi(g->gctx, (struct ggml_tensor *)a, (struct ggml_tensor *)pos, nullptr,
++                                  n_dims, sections, mode, 0, freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
++}
++
++fng_t fng_permute(fng_g_t g, fng_t a, int ax0, int ax1, int ax2, int ax3) {
++    OP(g)
++    return (fng_t)ggml_permute(g->gctx, (struct ggml_tensor *)a, ax0, ax1, ax2, ax3);
++}
++
++fng_t fng_view_3d(fng_g_t g, fng_t a, int64_t ne0, int64_t ne1, int64_t ne2,
++                  size_t nb1, size_t nb2, size_t off) {
++    OP(g)
++    return (fng_t)ggml_view_3d(g->gctx, (struct ggml_tensor *)a, ne0, ne1, ne2, nb1, nb2, off);
++}
++
++fng_t fng_view_4d(fng_g_t g, fng_t a, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
++                  size_t nb1, size_t nb2, size_t nb3, size_t off) {
++    OP(g)
++    return (fng_t)ggml_view_4d(g->gctx, (struct ggml_tensor *)a, ne0, ne1, ne2, ne3, nb1, nb2, nb3, off);
++}
++
++fng_t fng_reshape_4d(fng_g_t g, fng_t a, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3) {
++    OP(g)
++    return (fng_t)ggml_reshape_4d(g->gctx, (struct ggml_tensor *)a, ne0, ne1, ne2, ne3);
++}
++
++fng_t fng_reshape_2d(fng_g_t g, fng_t a, int64_t ne0, int64_t ne1) {
++    OP(g)
++    return (fng_t)ggml_reshape_2d(g->gctx, (struct ggml_tensor *)a, ne0, ne1);
++}
++
++fng_t fng_cont(fng_g_t g, fng_t a) {
++    OP(g)
++    return (fng_t)ggml_cont(g->gctx, (struct ggml_tensor *)a);
++}
++
++fng_t fng_cast(fng_g_t g, fng_t a, int type) {
++    OP(g)
++    return (fng_t)ggml_cast(g->gctx, (struct ggml_tensor *)a, (enum ggml_type)type);
++}
++
++fng_t fng_scale(fng_g_t g, fng_t a, float s) {
++    OP(g)
++    return (fng_t)ggml_scale(g->gctx, (struct ggml_tensor *)a, s);
++}
++
++fng_t fng_get_rows(fng_g_t g, fng_t a, fng_t rows) {
++    OP(g)
++    return (fng_t)ggml_get_rows(g->gctx, (struct ggml_tensor *)a, (struct ggml_tensor *)rows);
++}
++
++int fng_g_finish(fng_g_t g, fng_t out) {
++    if (!g || !g->gf || !out || g->finished) {
++        set_err(g ? g->e : nullptr, "fng_g_finish: bad state");
++        return -1;
++    }
++    struct ggml_tensor * o = (struct ggml_tensor *)out;
++    ggml_build_forward_expand(g->gf, o);
++    ggml_set_output(o);
++    if (!ggml_gallocr_reserve(g->ar, g->gf)) {
++        set_err(g->e, "fng_g_finish: ggml_gallocr_reserve failed");
++        return -2;
++    }
++    if (!ggml_gallocr_alloc_graph(g->ar, g->gf)) {
++        set_err(g->e, "fng_g_finish: ggml_gallocr_alloc_graph failed");
++        return -3;
++    }
++    g->out     = o;
++    g->bytes   = ggml_gallocr_get_buffer_size(g->ar, 0);
++    g->finished = true;
++    return 0;
++}
++
++int fng_g_run(fng_g_t g) {
++    if (!g || !g->finished) {
++        set_err(g ? g->e : nullptr, "fng_g_run: call fng_g_finish first");
++        return -1;
++    }
++    enum ggml_status st = ggml_backend_graph_compute(g->e->be, g->gf);
++    if (st != GGML_STATUS_SUCCESS) {
++        set_err(g->e, st == GGML_STATUS_ABORTED ? "compute aborted" : "compute failed (oom?)");
++        return -2;
++    }
++    return 0;
++}
++
++void * fng_g_out(fng_g_t g) {
++    return (g && g->out) ? g->out->data : nullptr;
++}
++
++size_t fng_g_bytes(fng_g_t g) {
++    return g ? g->bytes : 0;
++}
++
++int fng_g_nodes(fng_g_t g) {
++    return (g && g->gf) ? (int)ggml_graph_n_nodes(g->gf) : 0;
++}
++
++const char * fng_g_out_op(fng_g_t g) {
++    if (!g || !g->out) {
++        return "(no output)";
++    }
++    return ggml_op_name(g->out->op);
++}
++
++int fng_set_data(fng_t t, const void * data) {
++    struct ggml_tensor * tns = (struct ggml_tensor *)t;
++    if (!tns || !data) {
++        return -1;
++    }
++    tns->data = const_cast<void *>(data);
++    return 0;
++}
++
++int fng_type_size(int type) {
++    return (int)ggml_type_size((enum ggml_type)type);
++}
++
++size_t fng_row_size(int type, int64_t ne) {
++    return ggml_row_size((enum ggml_type)type, ne);
++}
++
++const char * fng_version(void) {
++    static char buf[128];
++    std::snprintf(buf, sizeof(buf), "%s %s", ggml_version(), ggml_commit());
++    return buf;
++}
++
++// Which ggml unary op is FNFL's tanh GELU? Resolved by grep against this tree, asserted here so a
++// rename or a semantic change fails the build instead of shifting the merger by 1e-3.
++#ifndef FNG_GGML_GELU_OP
++#error "FNG_GGML_GELU_OP must be defined by the build (see fng_gelu)"
++#endif
++static_assert(FNG_GGML_GELU_OP == GGML_UNARY_OP_GELU || FNG_GGML_GELU_OP == GGML_UNARY_OP_GELU_QUICK ||
++              FNG_GGML_GELU_OP == GGML_UNARY_OP_GELU_ERF, "not a gelu op");
+diff --git a/fn/borrowed/ggml/bridge.h b/fn/borrowed/ggml/bridge.h
+new file mode 100644
+index 0000000..e658c93
+--- /dev/null
++++ b/fn/borrowed/ggml/bridge.h
+@@ -0,0 +1,136 @@
++#ifndef FNFL_FNG_GRAPH_H
++#define FNFL_FNG_GRAPH_H
++
++// Bridge between FNFL and an imported, symbol-hidden copy of upstream ggml (pinned 1.1.1 @ 0f72a86).
++//
++// This is the ONLY fork header allowed to know ggml exists. Everything below is extern "C" with an
++// opaque handle so no ggml type leaks into fn/: fn/vision never includes <ggml.h>, and a ggml version
++// bump means rebuilding this file and re-running the gates, not auditing the encoder for API drift.
++//
++// Two objects:
++//   fng_enc  - a backend + a persistent host-pointer weight arena. One per encoder, lives as long as it does.
++//   fng_g    - one graph and one allocation plan for one image geometry. Cache these per patch count:
++//              building a 27-block graph and reserving its buffer is not something you want per encode.
++//
++// Threading is the backend's problem: set it once at create. There is deliberately no second pool here -
++// a BLAS-backed port needs OPENBLAS_NUM_THREADS and OMP_NUM_THREADS capped *and* CPU affinity or the same
++// binary measures 5.9 s or 46 s; ggml has one pool, so --threads plus a cpuset is enough.
++//
++// Failure model: allocation/argument failures return NULL (or -1) and set a message readable through
++// fng_enc_error(). Nothing here calls exit/abort, because this runs inside a server that must keep
++// answering other slots.
++
++#include <stddef.h>
++#include <stdint.h>
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++typedef struct fng_enc_s * fng_enc_t;
++typedef struct fng_g_s   * fng_g_t;
++typedef struct fng_t_s   * fng_t;      // opaque ggml_tensor*
++
++// Must match ggml.h enum ggml_type (F32=0, F16=1, BF16=30). Asserted against the real header in
++// fng_graph.cpp; wrong here is a compile error, not a wrong number.
++enum fng_type {
++    FNG_T_F32  = 0,
++    FNG_T_F16  = 1,
++    FNG_T_BF16 = 30
++};
++
++// rope modes, mirroring GGML_ROPE_TYPE_{NORMAL,VISION}.
++enum fng_rope_mode {
++    FNG_ROPE_NORMAL = 0,
++    FNG_ROPE_VISION = 24
++};
++
++/* ---- lifecycle ------------------------------------------------------- */
++
++// threads <= 0 leaves the backend default. Returns NULL on failure; reason via fng_enc_error().
++fng_enc_t fng_enc_create(int threads);
++void      fng_enc_destroy(fng_enc_t e);
++const char * fng_enc_error(fng_enc_t e);
++
++/* ---- weights: wrap memory FNFL owns, never copy it ------------------- */
++
++// data must outlive the encoder. nn = row length (ne0) x rows (ne1), matching ggml_mul_mat's contract:
++// a weight that multiplies an [in, rows] activation is built with ne0 = in.
++// Calling these again with the same (data, shape, type, rank) returns the SAME tensor: weight tensors
++// are built once per encoder, not once per graph, because the arena they live in is only freed whole.
++fng_t fng_w1d(fng_enc_t e, int type, int64_t ne0, const void * data, const char * name);
++fng_t fng_w2d(fng_enc_t e, int type, int64_t ne0, int64_t ne1, const void * data, const char * name);
++
++/* ---- graph build ---------------------------------------------------- */
++
++// max_nodes bounds the cgraph; exceeding it is a hard error, not silent truncation.
++fng_g_t fng_g_begin(fng_enc_t e, int max_nodes);
++void    fng_g_destroy(fng_g_t g);
++
++// inputs: memory the caller owns for the duration of one run.
++fng_t fng_g_inp2d (fng_g_t g, int type, int64_t ne0, int64_t ne1, const void * data);
++fng_t fng_g_inp3d (fng_g_t g, int type, int64_t ne0, int64_t ne1, int64_t ne2, const void * data);
++fng_t fng_g_inp1di(fng_g_t g, const int32_t * data, int64_t n);   // rope positions: 4 values per position
++fng_t fng_a2d     (fng_g_t g, int64_t ne0, int64_t ne1);          // F32 activation, no caller memory
++fng_t fng_a4d     (fng_g_t g, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3);
++
++// ops (thin wrappers; the signatures are commented in fng_graph.cpp with file:line from ggml.h).
++fng_t fng_mul_mat   (fng_g_t g, fng_t w, fng_t x);                // C = w^T * x, [w.ne0, x.ne1]
++fng_t fng_mul       (fng_g_t g, fng_t a, fng_t b);                // elementwise, broadcasts ne[1]==1
++fng_t fng_sub       (fng_g_t g, fng_t a, fng_t b);
++fng_t fng_cpy       (fng_g_t g, fng_t src, fng_t dst_view);       // writes src into a strided view
++// Join two tensors along `dim`. Prefer this over cpy-into-a-leaf: ggml_build_forward_expand walks src
++// edges from the output and stops at leaves, so a leaf that is only ever written by ggml_cpy orphans
++// every op that produced the values - they are never added to the graph and never execute.
++fng_t fng_concat    (fng_g_t g, fng_t a, fng_t b, int dim);
++fng_t fng_add       (fng_g_t g, fng_t a, fng_t b);
++fng_t fng_norm      (fng_g_t g, fng_t a, float eps);              // LayerNorm (mean+var+scale+shift)
++fng_t fng_gelu      (fng_g_t g, fng_t a);                         // tanh GELU; asserts the op is exact
++fng_t fng_soft_max  (fng_g_t g, fng_t a, float scale);
++fng_t fng_flash_attn(fng_g_t g, fng_t q, fng_t k, fng_t v, float scale);
++fng_t fng_rope_multi(fng_g_t g, fng_t a, fng_t pos, int n_dims,
++                     int s0, int s1, int s2, int s3, int mode, float freq_base);
++fng_t fng_permute   (fng_g_t g, fng_t a, int ax0, int ax1, int ax2, int ax3);
++fng_t fng_view_3d   (fng_g_t g, fng_t a, int64_t ne0, int64_t ne1, int64_t ne2,
++                     size_t nb1, size_t nb2, size_t off);
++fng_t fng_view_4d   (fng_g_t g, fng_t a, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
++                     size_t nb1, size_t nb2, size_t nb3, size_t off);
++fng_t fng_reshape_4d(fng_g_t g, fng_t a, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3);
++fng_t fng_reshape_2d(fng_g_t g, fng_t a, int64_t ne0, int64_t ne1);
++fng_t fng_cont      (fng_g_t g, fng_t a);
++fng_t fng_cast      (fng_g_t g, fng_t a, int type);
++fng_t fng_scale     (fng_g_t g, fng_t a, float s);
++fng_t fng_get_rows  (fng_g_t g, fng_t a, fng_t rows);
++
++// Finish: marks `out` as the graph output, reserves the buffer and assigns node buffers.
++// After this the graph is frozen; further fng_* op calls are a bug.
++int   fng_g_finish(fng_g_t g, fng_t out);
++
++/* ---- execute -------------------------------------------------------- */
++
++int    fng_g_run   (fng_g_t g);              // 0 on success
++void * fng_g_out   (fng_g_t g);              // F32 result, valid until the next run or destroy
++size_t fng_g_bytes (fng_g_t g);              // activation bytes the plan reserved
++int    fng_g_nodes (fng_g_t g);
++// The op name of the graph's output node. When a build silently stops early, this says where: a whole
++// encoder must end in the merger's last add, and anything earlier means the graph is not what the
++// caller thinks it is. Cheaper than reasoning about node counts.
++const char * fng_g_out_op (fng_g_t g);
++
++// Re-point a cached graph's input tensor at new caller memory. Graphs are cached per image geometry, but
++// the rows / position / rope tables change with every image, so a reused graph must be rewired before
++// each run. Legal only before fng_g_run (the plan is frozen after fng_g_finish, but data pointers are
++// ours to change); wrong use shows up as stale pixels, which parity catches.
++int   fng_set_data(fng_t t, const void * data);
++
++/* ---- introspection (used by the gates, not by the engine) ----------- */
++
++int    fng_type_size(int type);              // bytes per element, for the host-side weight census
++size_t fng_row_size (int type, int64_t ne);  // bytes in one row of `ne` elements (block quants included)
++const char * fng_version(void);              // "1.1.1 <commit>", so a log line can prove what ran
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif // FNFL_FNG_GRAPH_H
+diff --git a/fn/borrowed/ggml/fng_prefix.h b/fn/borrowed/ggml/fng_prefix.h
+new file mode 100644
+index 0000000..0ad408c
+--- /dev/null
++++ b/fn/borrowed/ggml/fng_prefix.h
+@@ -0,0 +1,98 @@
++#ifndef FNFL_FNG_PREFIX_H
++#define FNFL_FNG_PREFIX_H
++
++// Renames every ggml entry point the bridge calls, so this translation unit links against the copy of
++// upstream ggml whose definitions were renamed by `objcopy --prefix-symbols=fng_`.
++//
++// Why this file must be included BEFORE <ggml.h>: the macro rewrites the declarations in the header as
++// well as the calls here, which is what makes the rename complete. Included after, you get a header
++// declaring ggml_init and a call site asking for fng_ggml_init: an undefined reference (loud, good) or
++// - worse - a silently different overload if something else provided the old name.
++//
++// The list must stay in lockstep with the archives. If you add a ggml call to fng_graph.cpp, add it
++// here first, or the link fails with `undefined reference to fng_ggml_xxx` - which is the good failure
++// mode. Anything NOT listed here resolves to the fork's own statically linked ggml, whose struct
++// layouts differ (vendored 0.24.0 vs imported 1.1.1): a call to an unrenamed ggml function would be
++// memory corruption, not a link error. That asymmetry is the entire reason this file exists.
++//
++// Measured: vendored libggml-base.so.0.24.0 exports 451 ggml_*/gguf_* definitions, upstream 1.1.1
++// exports 1363, 341 share a name, and 18 of them are functions this bridge calls (ggml_init, ggml_free,
++// ggml_new_tensor_{1d,2d,3d,4d}, ggml_nbytes, ggml_backend_graph_compute, ...). After objcopy the
++// overlap is 0.
++
++#define ggml_init                          fng_ggml_init
++#define ggml_free                          fng_ggml_free
++#define ggml_used_mem                      fng_ggml_used_mem
++#define ggml_tensor_overhead               fng_ggml_tensor_overhead
++#define ggml_graph_overhead_custom         fng_ggml_graph_overhead_custom
++// This tree exposes ggml_new_graph / ggml_new_graph_custom. `ggml_graph_new` is a name from a newer
++// upstream and is NOT declared in this ggml.h - grepping for it returns nothing, which is how I found
++// the mistake before a link error found it for me.
++#define ggml_new_graph_custom              fng_ggml_new_graph_custom
++#define ggml_new_tensor                    fng_ggml_new_tensor
++#define ggml_new_tensor_1d                 fng_ggml_new_tensor_1d
++#define ggml_new_tensor_2d                 fng_ggml_new_tensor_2d
++#define ggml_new_tensor_3d                 fng_ggml_new_tensor_3d
++#define ggml_new_tensor_4d                 fng_ggml_new_tensor_4d
++#define ggml_set_name                      fng_ggml_set_name
++#define ggml_set_input                     fng_ggml_set_input
++#define ggml_set_output                    fng_ggml_set_output
++#define ggml_set_no_alloc                  fng_ggml_set_no_alloc
++// Not a ggml call: declared here so the bridge's own exported helper name stays consistent with the
++// rest of the fng_* surface even though it renames nothing.
++#define FNG_HAS_SET_DATA 1
++#define ggml_reshape_2d                    fng_ggml_reshape_2d
++#define ggml_reshape_3d                    fng_ggml_reshape_3d
++#define ggml_reshape_4d                    fng_ggml_reshape_4d
++#define ggml_view_2d                       fng_ggml_view_2d
++#define ggml_view_3d                       fng_ggml_view_3d
++#define ggml_view_3d                       fng_ggml_view_3d
++#define ggml_view_4d                       fng_ggml_view_4d
++#define ggml_permute                       fng_ggml_permute
++#define ggml_cont                          fng_ggml_cont
++#define ggml_cast                          fng_ggml_cast
++#define ggml_scale                         fng_ggml_scale
++#define ggml_get_rows                      fng_ggml_get_rows
++#define ggml_mul                           fng_ggml_mul
++#define ggml_sub                           fng_ggml_sub
++#define ggml_op_name                       fng_ggml_op_name
++#define ggml_cpy                           fng_ggml_cpy
++#define ggml_concat                        fng_ggml_concat
++#define ggml_mul_mat                       fng_ggml_mul_mat
++#define ggml_add                           fng_ggml_add
++#define ggml_norm                          fng_ggml_norm
++#define ggml_rms_norm                      fng_ggml_rms_norm
++#define ggml_unary                         fng_ggml_unary
++#define ggml_soft_max                      fng_ggml_soft_max
++#define ggml_soft_max_ext                  fng_ggml_soft_max_ext
++#define ggml_flash_attn_ext                fng_ggml_flash_attn_ext
++#define ggml_rope_multi                    fng_ggml_rope_multi
++#define ggml_build_forward_expand          fng_ggml_build_forward_expand
++#define ggml_graph_n_nodes                 fng_ggml_graph_n_nodes
++#define ggml_type_size                     fng_ggml_type_size
++#define ggml_row_size                      fng_ggml_row_size
++#define ggml_nbytes                        fng_ggml_nbytes
++#define ggml_nelements                     fng_ggml_nelements
++#define ggml_backend_cpu_init              fng_ggml_backend_cpu_init
++#define ggml_backend_cpu_set_n_threads     fng_ggml_backend_cpu_set_n_threads
++#define ggml_backend_cpu_buffer_type       fng_ggml_backend_cpu_buffer_type
++#define ggml_backend_graph_compute         fng_ggml_backend_graph_compute
++#define ggml_backend_free                  fng_ggml_backend_free
++#define ggml_gallocr_new                   fng_ggml_gallocr_new
++#define ggml_gallocr_free                  fng_ggml_gallocr_free
++#define ggml_gallocr_reserve               fng_ggml_gallocr_reserve
++#define ggml_gallocr_alloc_graph           fng_ggml_gallocr_alloc_graph
++#define ggml_gallocr_get_buffer_size       fng_ggml_gallocr_get_buffer_size
++#define ggml_version                       fng_ggml_version
++#define ggml_commit                        fng_ggml_commit
++
++// Which ggml unary op reproduces FNFL's tanh-approximation GELU (fn/vision/vision_ref.cpp::gelu).
++// Set from the build line (-DFNG_GGML_GELU_OP=GGML_UNARY_OP_GELU_QUICK) rather than baked in: the m2
++// harness runs both arms and prints each one's deviation, because "is ggml's GELU the tanh form or the
++// erf form?" is a question about this tree, and I would rather answer it with a measurement than with
++// my recollection of upstream conventions. The default below is only what compiles if you forget -D.
++#ifndef FNG_GGML_GELU_OP
++#define FNG_GGML_GELU_OP GGML_UNARY_OP_GELU
++#endif
++
++#endif // FNFL_FNG_PREFIX_H
+diff --git a/fn/fnfl.h b/fn/fnfl.h
+index 5527522..c652d0c 100644
+--- a/fn/fnfl.h
++++ b/fn/fnfl.h
+@@ -50,6 +50,11 @@ struct fnfl_config {
+     int32_t expert_cpu = -1;      // ME1 (--fnfl-expert-cpu): the CPU expert workers; -1: physical cores less one
+     bool cached_tp = false;       // ME1 (--fnfl-cached-tp): the two cards with the routed experts from the cache
+     bool kv_host = false;         // ME1 (--fnfl-kv-host, one device): the host-backed KV tier (fn/model/kv_tier.h)
++    bool vision_host = false;     // VISH (--fnfl-vision-host): the projector's encoder on the host's CPU
++    int32_t vision_host_threads = 8; // VISH (--fnfl-vision-host-threads N): worker threads a host encode uses
++    int32_t vision_host_slice = 1;   // VISH (--fnfl-vision-host-slice N): encoder blocks a host read step finishes
++    int32_t vision_host_cpus = 0;    // VISH (--fnfl-vision-host-cpus N): cores to confine those threads to; 0 off
++    bool    vision_host_f16 = false; // VISH (--fnfl-vision-host-weights f16): half-width weights, half the pinned MB
+     int32_t device_cap_mib = -1;  // ME1 (--fnfl-device-cap-mib): a ceiling on the device's whole use; -1 none
+     // ME2 (--fnfl-expert-profile PATH, --fnfl-expert-profile-save PATH, --fnfl-expert-swap-overlap 0|1; expire at
+     // ME2's disposition): the cache's boot ranking (a STRP file; empty: expert order), where it saves the learned
+diff --git a/fn/glue/fnfl_glue.cpp b/fn/glue/fnfl_glue.cpp
+index c63870e..dd36002 100644
+--- a/fn/glue/fnfl_glue.cpp
++++ b/fn/glue/fnfl_glue.cpp
+@@ -441,6 +441,11 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
+     }
+     lp.expert_cache = cached;
+     lp.kv_host = params.config.kv_host;
++    lp.vision_host = params.config.vision_host;                  // VISH: the host CPU projector encoder
++    lp.vision_host_threads = params.config.vision_host_threads;
++    lp.vision_host_slice   = params.config.vision_host_slice;   // VISH
++    lp.vision_host_cpus    = params.config.vision_host_cpus;    // VISH
++    lp.vision_host_f16     = params.config.vision_host_f16;     // VISH
+     lp.n_slots = params.n_parallel; // MU1
+     lp.kv_window = sv.kv_window; // ME3: --fnfl-kv-window
+     lp.kv_q8 = kv_q8;            // KV8
+diff --git a/fn/loader/load_check.cpp b/fn/loader/load_check.cpp
+index 22dce66..be2eede 100644
+--- a/fn/loader/load_check.cpp
++++ b/fn/loader/load_check.cpp
+@@ -123,7 +123,7 @@ bool reserve(model::model & m, const model::buffer_class & plan, account_row & r
+         row.allocation[c] = plan.allocation(c);
+         std::string err;
+         // BG3: a host class (the checkpoint books) in pinned host memory, as the run load places it
+-        const bool host = model::host_class(plan.name, m.single, m.kv_host);
++        const bool host = model::host_class(plan.name, m.single, m.kv_host, m.vision_host);
+         if (!(host ? out->buf[c].allocate_host(m.device[c], (size_t)row.allocation[c], err, false)
+                    : out->buf[c].allocate(m.device[c], (size_t)row.allocation[c], err))) {
+             fprintf(stderr, "load-check: %s: %s\n", plan.name.c_str(), err.c_str());
+diff --git a/fn/loader/loader.cpp b/fn/loader/loader.cpp
+index 097fe6d..8394c00 100644
+--- a/fn/loader/loader.cpp
++++ b/fn/loader/loader.cpp
+@@ -711,6 +711,11 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
+     m.single = p.device[0] == p.device[1];
+     m.expert_cache = p.expert_cache;
+     m.kv_host = p.kv_host;
++    m.vision_host = p.vision_host;                               // VISH: the host CPU projector encoder
++    m.vision_host_threads = p.vision_host_threads;
++    m.vision_host_slice   = p.vision_host_slice;   // VISH
++    m.vision_host_cpus    = p.vision_host_cpus;    // VISH
++    m.vision_host_f16     = p.vision_host_f16;     // VISH
+     m.kv_window = p.kv_window;
+     m.win          = p.win;
+     if (!m.win.valid() || (!m.win.whole() && ((m.single && !p.weights_only) || m.expert_cache || m.kv_host))) {
+diff --git a/fn/loader/loader.h b/fn/loader/loader.h
+index e98b317..dcbd5b6 100644
+--- a/fn/loader/loader.h
++++ b/fn/loader/loader.h
+@@ -52,6 +52,13 @@ struct load_params {
+     // in mapped pinned host memory and the tier's device class (state_params::kv_window); ME3 (--kv-window): its window
+     bool kv_host = false;
+     int32_t kv_window = 32768;
++    // VISH (--fnfl-vision-host, --fnfl-vision-host-threads N): the projector's encoder on the host's CPU via
++    // fn/borrowed/ggml/bridge.h; its weight and work classes move to pinned host memory (model::host_class)
++    bool vision_host = false;
++    int32_t vision_host_threads = 8;
++    int32_t vision_host_slice = 1;   // VISH
++    int32_t vision_host_cpus = 0;    // VISH
++    bool    vision_host_f16 = false; // VISH
+     // MU1 (--parallel 2..4, resident TP): the slots; above one, each slot's own classes (fn/model/state.h slot_class)
+     // and the shared KV pool (fn/model/kv_pool.h) at n_cells a slot, and the other-reader lane's classes. MXMU1: or 2
+     // on one card with the expert cache and the host-backed tier: each slot's classes of its own, no pool or lane
+diff --git a/fn/loader/run_load.cpp b/fn/loader/run_load.cpp
+index 844291e..b9c0e30 100644
+--- a/fn/loader/run_load.cpp
++++ b/fn/loader/run_load.cpp
+@@ -77,7 +77,7 @@ bool reserve_class(model::model & m, const model::buffer_class & plan, int64_t &
+     rc->plan = plan;
+     // ME1: on one device the prefill checkpoints are held in pinned host memory (completed copies, PF1's restore by
+     // cudaMemcpyDefault); with the host-backed KV tier the target and draft KV too (mapped)
+-    const bool host = model::host_class(plan.name, m.single, m.kv_host);
++    const bool host = model::host_class(plan.name, m.single, m.kv_host, m.vision_host);
+     const bool mapped = plan.name != "prefill checkpoints (PF1)" && plan.name != "vision staging (VIS1)";
+     for (int32_t c = 0; c < 2; ++c) {
+         const int64_t bytes = plan.allocation(c);
+@@ -135,7 +135,9 @@ bool reserve_vision(model::model &               m,
+                     bool                         borrow,
+                     int64_t &                    host_bytes,
+                     std::string &                err) {
+-    const model::reserved_class * arena = borrow ? m.state_class("other-reader arena (MU1)") : nullptr;
++    // VISH: with the projector on the host its classes are host-placed, so there is no device work buffer to
++    // borrow from the lane's arena.
++    const model::reserved_class * arena = borrow && !m.vision_host ? m.state_class("other-reader arena (MU1)") : nullptr;
+     for (const model::buffer_class & plan : model::vision_classes(vp)) {
+         std::unique_ptr<model::reserved_class> rc;
+         if (arena != nullptr && plan.name == "vision work (VIS1)" && plan.allocation(0) <= arena->plan.allocation(0) &&
+@@ -189,7 +191,7 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t
+         // every slot's whole history in pinned host memory: refused with the arithmetic when the host cannot hold it
+         int64_t slot_host = 0, engine_host = 0;
+         for (const model::buffer_class & plan : plans) {
+-            if (!model::host_class(plan.name, m.single, m.kv_host)) {
++            if (!model::host_class(plan.name, m.single, m.kv_host, m.vision_host)) {
+                 continue;
+             }
+             (model::slot_class(plan.name) ? slot_host : engine_host) += plan.allocation(0) + plan.allocation(1);
+diff --git a/fn/model/model.h b/fn/model/model.h
+index 607f727..c3a8cf9 100644
+--- a/fn/model/model.h
++++ b/fn/model/model.h
+@@ -137,6 +137,13 @@ class model {
+     // memory; ME3 (--kv-window): its window in cells (kv_tier::window_cells by default)
+     bool kv_host = false;
+     int32_t kv_window = 32768;
++    // VISH (--fnfl-vision-host): the projector's encoder runs on the host's CPU (fn/vision/host_vision.h), so
++    // its weight and work classes are host-placed; threads is the encoder's worker count
++    bool vision_host = false;
++    int32_t vision_host_threads = 8;
++    int32_t vision_host_slice = 1;   // VISH: encoder blocks one host read step finishes
++    int32_t vision_host_cpus = 0;    // VISH: cores the host encoder threads are confined to (0: unset)
++    bool    vision_host_f16 = false; // VISH: the graphs multiply half-width weights
+     // KV8 (--fnfl-kv-format q8): the target KV classes hold the 8-bit format (state_params::kv_q8), set by
+     // reserve_state
+     bool kv_q8 = false;
+diff --git a/fn/model/state.cpp b/fn/model/state.cpp
+index ade7191..741a654 100644
+--- a/fn/model/state.cpp
++++ b/fn/model/state.cpp
+@@ -133,7 +133,13 @@ int64_t bytes_per_cell(int32_t card, bool kv_q8, const window & w) {
+     return kv + draft_kv + index + draft_index;
+ }
+ 
+-bool host_class(const std::string & name, bool /* single */, bool kv_host) {
++// VISH (--fnfl-vision-host): the projector's encoder runs on the host's CPU through fn/borrowed/ggml/bridge.h, so the
++// two vision classes that normally live on the cards - its weights and its work buffers - join them in
++// pinned host memory. That is the switch's whole prize: about 0.69 GiB a card back to the KV pool.
++bool host_class(const std::string & name, bool /* single */, bool kv_host, bool vision_host) {
++    if (vision_host && (name == "vision weights (VIS1)" || name == "vision work (VIS1)")) {
++        return true;
++    }
+     return name == "vision staging (VIS1)" || name == "prefill checkpoints (PF1)" ||
+            (kv_host && (name == "target KV (K0)" || name == "draft KV (F16)" || name == "target index keys (ME6)" ||
+                         name == "draft index keys (ME6)"));
+diff --git a/fn/model/state.h b/fn/model/state.h
+index 4cd5e10..cfe9d9c 100644
+--- a/fn/model/state.h
++++ b/fn/model/state.h
+@@ -129,7 +129,7 @@ std::vector<buffer_class> state_classes(const state_params & p);
+ // one book a slot), and with the host-backed KV tier (kv_host) the target and draft KV (mapped: the tier's gathers and the draft's prompt K/V writes
+ // reach it from the device); ME6: and the target and draft index keys (mapped, the tier's key history); VIS1: the
+ // vision staging (not mapped)
+-bool host_class(const std::string & name, bool single, bool kv_host);
++bool host_class(const std::string & name, bool single, bool kv_host, bool vision_host = false);
+ 
+ // the prefill chunk buffers of one chunk size (the prefill design's memory formulas; EP1's workspace)
+ buffer_class chunk_class(int32_t chunk_rows);
+diff --git a/fn/runtime/vision_service.cpp b/fn/runtime/vision_service.cpp
+index 517612a..59f7e3a 100644
+--- a/fn/runtime/vision_service.cpp
++++ b/fn/runtime/vision_service.cpp
+@@ -1,4 +1,5 @@
+ #include "fn/runtime/vision_service.h"
++#include "fn/vision/host_affinity.h"  // VISH: --fnfl-vision-host-cpus applies here, per slice
+ 
+ #include "fn/kernels/embed/embed.h"
+ #include "fn/model/pass.h"
+@@ -54,6 +55,19 @@ void vision_service::release() {
+         enc_[c].release();  // synchronizes its stream
+         w_[c].release();
+     }
++    // VISH: the host encoder's graphs and the F32 weights they wrap, plus the merger's staging. reset() is
++    // cheap and empty when the flag was off, so this is the same path either way.
++    host_v_.reset();
++    hw_enc_ = vision::host::enc_weights();
++    host_rows_.clear();
++    host_   = false;
++    for (int32_t c = 0; c < 2; ++c) {
++        if (tok_dev_[c] != nullptr) {
++            cudaSetDevice(m_->device[c]);
++            cudaFree(tok_dev_[c]);
++            tok_dev_[c] = nullptr;
++        }
++    }
+     if (own_s1_ != nullptr) {
+         cudaSetDevice(m_->device[1]);
+         cudaStreamSynchronize(st(own_s1_));
+@@ -114,6 +128,52 @@ bool vision_service::init(model::model & m, const std::string & path, std::strin
+     if (!range_check(hw, rr) || !rr.ok) {
+         return fail(err, path + ": the FP16 range proof failed (an operand bound reaches 65,504)");
+     }
++    // VISH (--fnfl-vision-host): the encoder is the host's CPU, so the two classes that normally live on the
++    // cards are pinned host memory (model::host_class), nothing here uploads a weight, and the lane's device
++    // rows are filled by the merger's copy in advance_host. The classes are still reserved and still accounted
++    // for by state.h's plan; only their placement differs, which is why the checks above are unchanged.
++    if (m.vision_host) {
++        const double eps = vision_profiles[hw.profile].eps;
++        if (!host::convert_weights(hw, hw_enc_, err, m.vision_host_f16)) {
++            release();
++            return fail(err, path + ": " + err);
++        }
++        hw = host_weights();  // the F32 copy is the encoder's now
++        host_ = true;
++        if (!host_v_.init(hw_enc_, eps, m.vision_host_threads, m.vision_host_cpus, err)) {
++            release();
++            return fail(err, path + ": " + err);
++        }
++        mode_ = mode::encoder;
++        m_    = &m;
++        if (!own_stream(err) || !attach(m, err)) {
++            return false;
++        }
++        std::fprintf(stderr,
++                     "FNFL vision: %s: host encoder (%s, %d worker threads): weights %.1f + %.1f MiB and scratch "
++                     "%.1f MiB in pinned host memory rather than on the cards, %d read lane%s (%d and %d rows)\n",
++                     path.c_str(), fng_version(), m.vision_host_threads, double(want_w[0]) / 1048576.0,
++                     double(want_w[1]) / 1048576.0, double(want_s) / 1048576.0, lanes_, lanes_ > 1 ? "s" : "",
++                     lane_rows_[0], lane_rows_[1]);
++        // The three tuning knobs, on their own line so a reader can tell what this box was asked to do -- and, on
++        // the f16 path, what the narrower operands actually cost. Those numbers are measured over every weight of
++        // the six converted operands at load, not sampled, so the banner is evidence rather than a claim.
++        char cost[256];
++        if (hw_enc_.f16) {
++            std::snprintf(cost, sizeof(cost),
++                          "f16 (moves %.1e of the converted weights' own energy, worst single weight %.1e, %zu of "
++                          "%zu over 1e-3, %zu below F16 smallest normal)",
++                          hw_enc_.conv_rel_l2, hw_enc_.conv_worst, hw_enc_.conv_over, hw_enc_.conv_n,
++                          hw_enc_.conv_tiny);
++        } else {
++            std::snprintf(cost, sizeof(cost), "f32 (BF16 widened, exact)");
++        }
++        std::fprintf(stderr, "FNFL vision: host encoder multiplies %s, %d block%s per read step, cores: %s\n",
++                     cost, m.vision_host_slice, m.vision_host_slice == 1 ? "" : "s",
++                     host_v_.affinity_note().empty() ? "wherever the OS puts them (--fnfl-vision-host-cpus N)"
++                                                     : host_v_.affinity_note().c_str());
++        return true;
++    }
+     m_ = &m;
+     for (int32_t c = 0; c < 2; ++c) {
+         const int32_t b0 = c == 0 ? 0 : vision_split, b1 = c == 0 ? vision_split : blocks;
+@@ -169,7 +229,10 @@ bool vision_service::token_row(target & t, bool drafts, std::string & err) {
+         wc->plan.parts[1].bytes[1] != model::vision_token_row_bytes) {
+         return fail(err, "the image-token row differs from state.h's layout");
+     }
+-    uint8_t * const      p[2] = { wc->part_ptr(1, 0), wc->part_ptr(1, 1) };
++    uint8_t * const p[2] = { host_ ? tok_dev_[0] : wc->part_ptr(1, 0), host_ ? tok_dev_[1] : wc->part_ptr(1, 1) };
++    if (host_ && (p[0] == nullptr || p[1] == nullptr)) {
++        return fail(err, "host vision: token_row has no device scratch (attach did not run)");
++    }
+     const int32_t        d[2] = { m_->device[0], m_->device[1] };
+     const int32_t        tok  = image_token;
+     fn::embed::rows_args a[2];
+@@ -247,6 +310,19 @@ bool vision_service::own_stream(std::string & err) {
+ }
+ 
+ bool vision_service::attach(model::model & m, std::string & err) {
++    // VISH: with the flag the class token_row() writes into is pinned host memory, while the writes it makes
++    // are cudaMemset, cudaMemcpy and device kernels. The row is rebuilt from the target's own embedding on
++    // every call, so it gets a device scratch of the same layout instead: the same bytes, in the address space
++    // the code expects. 14 KiB a card.
++    if (host_) {
++        for (int32_t c = 0; c < 2; ++c) {
++            if (!ok(cudaSetDevice(m.device[c]), "device", err) ||
++                !ok(cudaMalloc(reinterpret_cast<void **>(&tok_dev_[c]), size_t(model::vision_token_row_bytes)),
++                    "token row scratch", err)) {
++                return false;
++            }
++        }
++    }
+     const model::reserved_class * dc = m.state_class("vision work (VIS1)");
+     const model::reserved_class * hc = m.state_class("vision staging (VIS1)");
+     lanes_                           = 0;
+@@ -313,6 +389,9 @@ bool vision_service::synthetic(const image_span & s, int32_t lane, std::string &
+ }
+ 
+ bool vision_service::advance(int32_t budget, std::string & err) {
++    if (host_) {
++        return advance_host(budget, err);  // VISH: the same slice machine with no card in it
++    }
+     const queued &           q  = queue_.front();
+     const vision::prepared & im = *q.img;
+     const int32_t            d0 = m_->device[0], d1 = m_->device[1];
+@@ -365,6 +444,49 @@ bool vision_service::advance(int32_t budget, std::string & err) {
+     return true;
+ }
+ 
++// VISH: advance() without a card. The patch embedding is the patch-embed graph; a range is a graph whose input
++// is the residual the previous range ended on, which is the state the device path carries in
++// encoder::residual() and hands across the cards with begin_from_residual. The merger writes the image's rows
++// to a host vector and this copies them into the lane's device rows, on card 1's stream - the stream copy_run
++// and supplied are already ordered on - so the ordering the rest of the service relies on is unchanged. A
++// graph run blocks, so a slice is complete when this returns, as it must be: a read step is synchronous.
++bool vision_service::advance_host(int32_t budget, std::string & err) {
++    const queued & q = queue_.front();
++    // VISH (--fnfl-vision-host-cpus N): confine the thread running this slice and hand it back on the way out.
++    // Per slice, not per process: in the engine this is the queue worker that steps every other slot, and a mask
++    // left behind here would tax decode between images. OpenMP worker threads inherit this thread's mask.
++    const vision::host::core_scope aff(m_ != nullptr ? m_->vision_host_cpus : 0, host_v_.cpu_places());
++    if (aff.applied()) {
++        host_v_.observe_affinity(aff.observed());
++    }
++    int32_t        ran = 0;
++    while (ran < budget && next_ < vision::blocks) {
++        const int32_t b = next_;
++        const int32_t e = std::min(vision::blocks, b + (budget - ran));
++        if (b == 0 && !host_v_.embed(*q.img, err)) {
++            return fail(err, "host vision: patch embedding: " + err);
++        }
++        if (!host_v_.run_blocks(b, e, err)) {
++            return fail(err, "host vision: blocks " + std::to_string(b) + ".." + std::to_string(e) + ": " + err);
++        }
++        ran += e - b;
++        next_ = e;
++    }
++    if (next_ != vision::blocks) {
++        return true;  // the budget ran out inside the image; the next step continues from the residual
++    }
++    const int64_t rows = host_v_.image_token_rows();
++    host_rows_.resize(size_t(rows) * vision::out_width);
++    if (!host_v_.merge(host_rows_.data(), err)) {
++        return fail(err, "host vision: merger: " + err);
++    }
++    return ok(cudaSetDevice(m_->device[1]), "device", err) &&
++           ok(cudaMemcpyAsync(rows_[q.lane], host_rows_.data(), size_t(rows) * vision::out_width * 4,
++                              cudaMemcpyHostToDevice, st(s1_)),
++              "host vision: lane rows", err) &&
++           ok(cudaStreamSynchronize(st(s1_)), "host vision: lane rows", err);
++}
++
+ bool vision_service::copy_run(int32_t lane, const image_run & u, int64_t done, std::string & err) {
+     const int32_t d[2] = { m_->device[0], m_->device[1] };
+     cudaStream_t  s1   = st(s1_);
+@@ -415,6 +537,22 @@ bool vision_service::pending(int32_t lane) const {
+ 
+ bool vision_service::encode_step(int32_t lane, int32_t blocks, std::string & err) {
+     int32_t budget = std::max(1, blocks);
++    // VISH: prefill.cpp hands a slice INT32_MAX (or groups x layers), which is the right ask for the device
++    // encoder -- tens of milliseconds a block, on two cards, while the host idles -- and it is why a host
++    // encode logged "encoded in 1 step" with all 27 blocks in it. A read step is synchronous, and the engine
++    // paces it at ~100 ms (its own log: "budget known 99.9 ms"), so one 1080p host encode measured 27 s
++    // inside a single step and every other slot waited behind it. One block is the atomic floor here: it
++    // costs ~76 ms at 640x480 and ~1 s at 1080p, so this buys interleaving -- other slots step between
++    // blocks -- rather than making the image itself faster. Slicing one block at a time is what the service's
++    // own test certifies ("N one-block steps, the same rows bitwise"), and the range chain is bitwise equal to
++    // the whole-encoder graph in fnfl-host-vision-test. Device path unchanged, so a flag-off run is byte-identical.
++    if (host_) {
++        // VISH (--fnfl-vision-host-slice N): how many encoder blocks a host step may finish. 1 is the atomic
++        // floor and the default, i.e. what production runs today; N > 1 trades interleaving for fewer steps,
++        // which is the right trade on a single-slot box and the wrong one on a busy one. The device path is
++        // untouched either way, so a flag-off run is byte-identical.
++        budget = std::min(budget, m_ != nullptr ? m_->vision_host_slice : 1);
++    }
+     while (budget > 0 && pending(lane)) {
+         // the queue's front, whichever lane's (one encoder: images one after another)
+         const auto    t0  = std::chrono::steady_clock::now();
+@@ -425,7 +563,7 @@ bool vision_service::encode_step(int32_t lane, int32_t blocks, std::string & err
+         next_ = mode_ == mode::synthetic && good ? vision::blocks : next_;
+         budget -= next_ - was;
+         // the slice complete before the step returns (a read step is synchronous; writers' rounds follow it)
+-        for (int32_t k = 0; k < 2 && good && mode_ == mode::encoder; ++k) {
++        for (int32_t k = 0; k < 2 && good && mode_ == mode::encoder && !host_; ++k) {
+             good = ok(cudaSetDevice(m_->device[k]), "device", err) &&
+                    ok(cudaStreamSynchronize(st(enc_[k].stream())), "encoder slice", err);
+         }
+@@ -447,6 +585,11 @@ bool vision_service::encode_step(int32_t lane, int32_t blocks, std::string & err
+                      "(measured: its slices' host wall time)\n",
+                      q.slot, static_cast<long long>(q.span.cell), q.span.nx, q.span.ny, q.steps, q.steps > 1 ? "s" : "",
+                      q.wall_s * 1e3);
++        // Once an encode has actually run confined, say so: this is the mask the thread read back from /proc
++        // under it, which is the only evidence a --fnfl-vision-host-cpus number took effect.
++        if (host_ && !host_v_.affinity_observed().empty()) {
++            std::fprintf(stderr, "FNFL vision:   host encoder affinity: %s\n", host_v_.affinity_observed().c_str());
++        }
+         const queued done = queue_.front();
+         queue_.pop_front();
+         next_ = 0;
+@@ -467,6 +610,9 @@ void vision_service::forget(int32_t lane) {
+             cudaSetDevice(m_->device[k]);
+             cudaStreamSynchronize(st(enc_[k].stream()));
+         }
++        if (host_ && s1_ != nullptr) {  // VISH: the only stream in play is card 1's, and a lane-row copy may be on it
++            cudaStreamSynchronize(st(s1_));
++        }
+         next_ = 0;
+     }
+     for (auto it = queue_.begin(); it != queue_.end();) {
+diff --git a/fn/runtime/vision_service.h b/fn/runtime/vision_service.h
+index 3df573d..0e5eace 100644
+--- a/fn/runtime/vision_service.h
++++ b/fn/runtime/vision_service.h
+@@ -37,6 +37,8 @@
+ #include <deque>
+ #include <functional>
+ #include <memory>
++#include "fn/vision/host_vision.h"
++
+ #include <string>
+ #include <vector>
+ 
+@@ -122,6 +124,9 @@ class vision_service final : public pf_images {
+     // the queue front's next encoder blocks, at most `budget` (next_ onward): the patch embedding before block 0, the
+     // residual's copy to card 1 before block vision_split, the merger into the lane's encoder rows after the last
+     bool advance(int32_t budget, std::string & err);
++    // VISH (--fnfl-vision-host): the same slice machine with no card in it. The queue, the runs and the lane's
++    // device rows are unchanged; only the encoder and the merged rows' route to the lane differ.
++    bool advance_host(int32_t budget, std::string & err);
+     bool synthetic(const image_span & s, int32_t lane, std::string & err);  // the tests' rows into the lane's
+     bool copy_run(int32_t lane, const image_run & u, int64_t done, std::string & err);
+     bool supplied(void * const streams[2], std::string & err);  // the target streams wait for the supply copies
+@@ -158,6 +163,16 @@ class vision_service final : public pf_images {
+     void *                                       ev_up_[2][2][2] = {};  // lane, card, slot
+     std::vector<model::prompt_chunk::supply_run> runs_[2];
+     const float *      tok_full_[2] = { nullptr, nullptr };             // card: the image token's row (token_row)
++    // VISH (--fnfl-vision-host): the projector on the host's CPU. host_ picks the branch in advance() and
++    // token_row(); hw_enc_ is the weight set the graphs multiply (1.7 GiB of pinned host as f32, 0.85 GiB as
++    // projector's own classes); host_rows_ holds the merger's output before it goes to the lane's device rows;
++    // tok_dev_ is the device scratch token_row() writes, because with the flag the weights class it would
++    // otherwise use is pinned host memory and its work is cudaMemset and device kernels.
++    bool                           host_ = false;
++    vision::host::encoder_host     host_v_;
++    vision::host::enc_weights hw_enc_;
++    std::vector<float>             host_rows_;
++    uint8_t *                      tok_dev_[2] = { nullptr, nullptr };
+     std::deque<queued> queue_;
+     int32_t            next_    = 0;  // the queue front's next encoder block (0: not begun)
+     int64_t            encodes_ = 0;
+diff --git a/fn/tools/fnfl_host_vision.cpp b/fn/tools/fnfl_host_vision.cpp
+new file mode 100644
+index 0000000..c88aedc
+--- /dev/null
++++ b/fn/tools/fnfl_host_vision.cpp
+@@ -0,0 +1,421 @@
++// M2 spike harness (2026-11-30): run the ggml-graph host encoder against FNFL's own FP64 oracle on the
++// real projector file, stage by stage, and time it. Host-only: no CUDA, no engine, no restart.
++//   fnfl-host-vision-test MMPROJ THREADS [--no-ref] [--ref-always] [--stages] [--no-rope] [--gelu NAME] IMAGE...
++// VISH: the host projector's parity harness. The graphs here are the ones --fnfl-vision-host runs; the gate is
++// fn/vision/vision_ref.cpp's FP64 oracle stage by stage, plus the block-range chain against the whole graph.
++// --gelu is compile-time (FNG_GGML_GELU_OP), so a variant is a second build, not a flag.
++// --gelu is compile-time (FNG_GGML_GELU_OP), so a variant is a second build, not a flag.
++#include "fn/vision/host_encode.h"
++#include "fn/vision/host_affinity.h"  // --cpus: the same placement code the engine runs
++#include "fn/vision/image.h"
++#include "fn/vision/profile.h"
++#include "fn/vision/vision_ref.h"
++#include "fn/vision/weights.h"
++#include "fn/vision/host_vision.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <string>
++#include <vector>
++
++#if defined(FNG_GGML_GELU_OP)
++#define GELU_NAME "GGML_UNARY_OP_GELU"
++#else
++#define GELU_NAME "unset"
++#endif
++
++using namespace fn::vision;
++using namespace fn::vision::host;
++
++namespace {
++
++using clk = std::chrono::high_resolution_clock;
++
++double ms_since(clk::time_point t0) {
++    return std::chrono::duration<double, std::milli>(clk::now() - t0).count();
++}
++
++std::vector<uint8_t> read_file(const std::string & path) {
++    std::ifstream f(path, std::ios::binary);
++    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++}
++
++// distance in the terms the design gates are written in, plus the row that got worst
++struct dist {
++    double max_abs = 0, gmax = 0, mean_rel = 0, rel_l2 = 0;
++    int    worst = -1;
++};
++
++dist compare(const float * got, const double * ref, size_t rows, int cols) {
++    dist d;
++    double num = 0, den = 0, worst_rel = -1.0;
++    for (size_t r = 0; r < rows; ++r) {
++        const float  * a = got + r * size_t(cols);
++        const double * b = ref + r * size_t(cols);
++        double         rn = 0, rd = 0;
++        for (int c = 0; c < cols; ++c) {
++            const double dv = double(a[c]) - b[c];
++            d.max_abs = std::max(d.max_abs, std::fabs(dv));
++            d.gmax    = std::max(d.gmax, std::fabs(b[c]));
++            rn += dv * dv;
++            rd += b[c] * b[c];
++        }
++        num += rn;
++        den += rd;
++        const double rel = rd > 0 ? std::sqrt(rn / rd) : std::sqrt(rn);
++        d.mean_rel += rel;
++        if (rel > worst_rel) {
++            worst_rel = rel;
++            d.worst   = int(r);
++        }
++    }
++    d.mean_rel /= double(std::max<size_t>(1, rows));
++    d.rel_l2 = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
++    return d;
++}
++
++// FNFL's own tolerances for its CUDA kernels (fn/vision/vision_test.h:8-14), quoted so a result is read
++// against the bar the fork publishes for its own device path rather than against a number invented here.
++void report(const char * stage, const dist & d, double bar) {
++    std::printf("      %-14s max abs %.3e | rel L2 %.3e | mean rel %.3e | max|ref| %.1f | bar %.1e | %s\n", stage,
++                d.max_abs, d.rel_l2, d.mean_rel, d.gmax, bar, d.max_abs <= bar ? "PASS" : "FAIL");
++}
++
++// FNFL's per-stage bars are max-abs on stages whose values are O(1). For the deep chain and the encoder
++// output it publishes RELATIVE bars instead - whole encoder against FP64: max rel L2 <= 2e-2, mean <=
++// 5e-3 - so gating a chain whose values reach 9,159 on a 2e-2 absolute number measures the wrong thing.
++void report_rel(const char * stage, const dist & d, double rel_bar, double mean_bar) {
++    std::printf("      %-20s max abs %.3e | rel L2 %.3e | mean rel %.3e | max|ref| %.1f | rel bar %.1e/%.1e | %s\n",
++                stage, d.max_abs, d.rel_l2, d.mean_rel, d.gmax, rel_bar, mean_bar,
++                (d.rel_l2 <= rel_bar && d.mean_rel <= mean_bar) ? "PASS" : "FAIL");
++}
++
++}  // namespace
++
++int main(int argc, char ** argv) {
++    if (argc < 4) {
++        std::fprintf(stderr, "usage: %s MMPROJ THREADS [--weights f32|f16] [--cpus N] [--chunk N] [--no-ref] [--ref-always] [--stages] [--no-rope] IMAGE...\n",
++                     argv[0]);
++        return 2;
++    }
++    const std::string mmproj = argv[1];
++    const int         threads = std::atoi(argv[2]);
++    bool              do_ref = true, ref_always = false, stages = false;
++    int               rope_mode = 0;
++    bool              weights_f16 = false;
++    int               cpus = 0, chunk = 9;   // --cpus 0 leaves placement alone; --chunk 9 = three graphs
++    std::vector<std::string> images;
++    for (int i = 3; i < argc; ++i) {
++        const std::string a = argv[i];
++        if (a == "--no-ref") {
++            do_ref = false;
++        } else if (a == "--ref-always") {
++            ref_always = true;
++        } else if (a == "--stages") {
++            stages = true;
++        } else if (a == "--no-rope") {
++            rope_mode = 1;
++        } else if (a == "--weights" && i + 1 < argc) {
++            weights_f16 = argv[++i] == std::string("f16");
++        } else if (a == "--cpus" && i + 1 < argc) {
++            cpus = std::atoi(argv[++i]);
++        } else if (a == "--chunk" && i + 1 < argc) {
++            chunk = std::atoi(argv[++i]);
++        } else {
++            images.push_back(a);
++        }
++    }
++    if (chunk < 1 || chunk > blocks) {
++        std::fprintf(stderr, "--chunk is 1..%d\n", blocks);
++        return 2;
++    }
++
++    std::string err;
++    auto        t_start = clk::now();
++    host_weights hw;
++    if (!load_host(mmproj, hw, err)) {
++        std::fprintf(stderr, "load_host failed: %s\n", err.c_str());
++        return 1;
++    }
++    enc_weights fw;
++    if (!convert_weights(hw, fw, err, weights_f16)) {
++        std::fprintf(stderr, "convert_weights failed: %s\n", err.c_str());
++        return 1;
++    }
++    const double eps = (hw.profile >= 0 && hw.profile < n_vision_profiles)
++                           ? double(vision_profiles[hw.profile].eps)
++                           : 1e-6;
++    std::printf("ggml %s | gelu op %s | threads %d | weights %s | eps %.1e | blocks loaded %zu | weights ready in %.0f ms\n",
++                fng_version(), GELU_NAME, threads, weights_f16 ? "f16" : "f32", eps, fw.blk.size(),
++                ms_since(t_start));
++    // What the half-width operands cost, straight from the conversion the load just did. The engine prints the
++    // same numbers in its banner; here they sit next to the parity result they are meant to explain.
++    if (fw.f16) {
++        std::printf("conversion: moves %.1e of the converted weights' own energy, worst single weight %.1e, "
++                    "%zu of %zu over 1e-3, %zu below F16 smallest normal\n",
++                    fw.conv_rel_l2, fw.conv_worst, fw.conv_over, fw.conv_n, fw.conv_tiny);
++    }
++
++    // --cpus: confine this thread for the rest of the run, which is the same scope the engine opens per slice.
++    // The masks printed at the end are then the masks the encode actually ran under, not the ones it was
++    // restored to afterwards. Worker threads inherit this thread's mask when the OpenMP team starts.
++    std::string      aff_note;
++    std::vector<int> aff_places;
++    if (cpus > 0) {
++        request_cores(cpus, aff_note, aff_places);
++    }
++    fn::vision::host::core_scope aff(cpus, aff_places);
++    if (cpus > 0) {
++        std::printf("placement requested: %s\n", aff_note.c_str());
++        std::printf("placement applied:   %s\n", aff.note().c_str());
++    }
++
++    fng_enc_t enc = fng_enc_create(threads);
++    if (!enc) {
++        std::fprintf(stderr, "fng_enc_create failed\n");
++        return 1;
++    }
++
++    limits lim;
++    for (const std::string & path : images) {
++        const std::vector<uint8_t> bytes = read_file(path);
++        if (bytes.empty()) {
++            std::fprintf(stderr, "%s: no bytes\n", path.c_str());
++            return 1;
++        }
++        prepared img;
++        if (const status st = prepare(bytes.data(), bytes.size(), lim, img); st != status::ok) {
++            std::fprintf(stderr, "%s: prepare: %s\n", path.c_str(), status_text(st));
++            return 1;
++        }
++        const int32_t P = img.gw * img.gh, tok = P / 4;
++
++        vit_tables tb;
++        if (!build_tables(fw, img, tb, err)) {
++            std::fprintf(stderr, "%s: build_tables: %s\n", path.c_str(), err.c_str());
++            return 1;
++        }
++
++        auto        t0 = clk::now();
++        vit_graph full = vit_build(enc, fw, eps, img.gw, img.gh, VIT_FULL, rope_mode, err);
++        const double build_ms = ms_since(t0);
++        if (!full.g) {
++            std::fprintf(stderr, "%s: vit_build(full): %s\n", path.c_str(), err.c_str());
++            return 1;
++        }
++        t0 = clk::now();
++        const float * out = nullptr;
++        if (!vit_run(full, img, tb, &out, err)) {
++            std::fprintf(stderr, "%s: full encode: %s\n", path.c_str(), err.c_str());
++            return 1;
++        }
++        const double cold_ms = ms_since(t0);
++        t0                   = clk::now();
++        if (!vit_run(full, img, tb, &out, err)) {
++            std::fprintf(stderr, "%s: full encode (warm): %s\n", path.c_str(), err.c_str());
++            return 1;
++        }
++        const double warm_ms = ms_since(t0);
++        std::vector<float> mine(out, out + size_t(tok) * out_width);
++
++        std::printf("%-24s %dx%d -> %d patches, %d image tokens | nodes %d, reserved %.1f MiB | build %.0f ms | "
++                    "encode %.0f ms (warm %.0f ms)%s\n",
++                    path.c_str(), img.size.w, img.size.h, P, tok, full.nodes, double(full.bytes) / (1024.0 * 1024.0),
++                    build_ms, cold_ms, warm_ms, rope_mode == 1 ? " [rope OFF]" : "");
++        // A graph that stopped building early is still a graph: without this, a truncated encoder prints
++        // as a wrong-number failure instead of the API rejection it is. 27 blocks with the rope path is
++        // ~1.2k nodes, so anything much smaller means the build bailed.
++        if (!err.empty() || full.nodes < 1000) {
++            std::printf("      BUILD INCOMPLETE: nodes=%d ending at op %s | bench: %s | ggml: %s\n", full.nodes,
++                        fng_g_out_op(full.g), err.c_str(), fng_enc_error(enc));
++        }
++
++        const bool want_ref = do_ref && (ref_always || P <= 2000);
++        // Stages are their own question: they use the oracle's patch_embed and block chain, not
++        // ref::encoder, so --no-ref must not suppress them.
++        if (stages) {
++            std::vector<double> pos = ref::pos_resize(hw.pos, img.gw, img.gh);
++            std::vector<double> cur = ref::patch_embed(img.rows.data(), P, hw.patch, hw.patch_b, pos);
++            vit_graph emb = vit_build(enc, fw, eps, img.gw, img.gh, VIT_EMBED, rope_mode, err);
++            if (emb.g) {
++                std::printf("      [embed graph: %d nodes, ends at %s]\n", emb.nodes, fng_g_out_op(emb.g));
++                const float * eo = nullptr;
++                if (vit_run(emb, img, tb, &eo, err)) {
++                    report("patch_embed", compare(eo, cur.data(), size_t(P), width), 1e-5);
++                } else {
++                    std::printf("      patch_embed graph: %s\n", err.c_str());
++                }
++                vit_free(emb);
++            }
++            // Inside block 0, in two steps: qkv alone (pre-rotary, so rope cannot excuse it) against the
++            // oracle's own layernorm + BF16 product, then the finished block against ref::block. A
++            // layout error in the qkv view strides shows up in the first of these and nowhere else.
++            const int32_t       qkvw = int32_t(3 * width);
++            const int32_t       nh = 16, dh = 72;          // profile: 16 heads of 72, and 16*72 == width
++            std::vector<double> ln, qk;
++            vit_graph q1 = vit_build(enc, fw, eps, img.gw, img.gh, VIT_QKV, rope_mode, err);
++            if (q1.g) {
++                std::printf("      [block 0 qkv graph: %d nodes, ends at %s]\n", q1.nodes, fng_g_out_op(q1.g));
++                const float * qo = nullptr;
++                if (vit_run(q1, img, tb, &qo, err)) {
++                    ln = ref::layernorm(cur, P, width, hw.blk[0].ln1_w, hw.blk[0].ln1_b, eps);
++                    qk = ref::product(ln, P, width, hw.blk[0].qkv, qkvw, hw.blk[0].qkv_b, threads);
++                    report("block 0 qkv", compare(qo, qk.data(), size_t(P), qkvw), 1e-3);
++                } else {
++                    std::printf("      qkv graph: %s\n", err.c_str());
++                }
++                vit_free(q1);
++            }
++            // The arbitration stage: split the oracle's own qkv into heads, rotary it with the oracle's own
++            // rope, attend with the oracle's own attention, then rejoin heads in the layout my graph assumes
++            // and project. If this passes, rope pairing and assumption A1 are both right and the bug is in
++            // the FFN; if it fails, the two flagged assumptions are on trial. With --no-rope the oracle skips
++            // rotary too, which leaves A1 standing on its own.
++            if (!qk.empty()) {
++                const std::vector<double> pre = cur;                          // the block's input
++                std::vector<double>       att(size_t(P) * width);
++                std::vector<double>       qh(size_t(P) * dh), kh(size_t(P) * dh), vh(size_t(P) * dh),
++                                          ah(size_t(P) * dh);
++                for (int32_t h = 0; h < nh; ++h) {
++                    for (int32_t p = 0; p < P; ++p) {
++                        const size_t base = size_t(p) * qkvw + size_t(h) * dh;
++                        for (int32_t d = 0; d < dh; ++d) {
++                            qh[size_t(p) * dh + d] = qk[base + d];
++                            kh[size_t(p) * dh + d] = qk[base + width + d];
++                            vh[size_t(p) * dh + d] = qk[base + 2 * width + d];
++                        }
++                    }
++                    if (rope_mode == 0) {
++                        for (int32_t p = 0; p < P; ++p) {
++                            const int32_t g = p / 4, s = p % 4;
++                            const int32_t gx = 2 * (g % (img.gw / 2)) + s % 2, gy = 2 * (g / (img.gw / 2)) + s / 2;
++                            ref::rope(qh.data() + size_t(p) * dh, gy, gx);
++                            ref::rope(kh.data() + size_t(p) * dh, gy, gx);
++                        }
++                    }
++                    ref::attention(qh.data(), kh.data(), vh.data(), P, ah.data());
++                    for (int32_t p = 0; p < P; ++p) {
++                        for (int32_t d = 0; d < dh; ++d) {
++                            att[size_t(p) * width + size_t(h) * dh + d] = ah[size_t(p) * dh + d];
++                        }
++                    }
++                }
++                std::vector<double> ao = ref::product(att, P, width, hw.blk[0].o, width, hw.blk[0].o_b, threads);
++                for (size_t i = 0; i < ao.size(); ++i) {
++                    ao[i] += pre[i];
++                }
++                vit_graph at = vit_build(enc, fw, eps, img.gw, img.gh, VIT_ATTN, rope_mode, err);
++                if (at.g) {
++                    std::printf("      [block 0 attention graph: %d nodes, ends at %s]\n", at.nodes,
++                                fng_g_out_op(at.g));
++                    const float * ao_o = nullptr;
++                    if (vit_run(at, img, tb, &ao_o, err)) {
++                        report("block 0 attention", compare(ao_o, ao.data(), size_t(P), width), 4e-3);
++                    } else {
++                        std::printf("      attention graph: %s\n", err.c_str());
++                    }
++                    vit_free(at);
++                }
++            }
++            ref::block(hw.blk[0], cur, img.gw, img.gh, eps, threads);
++            vit_graph b1 = vit_build(enc, fw, eps, img.gw, img.gh, VIT_BLOCK1, rope_mode, err);
++            if (b1.g) {
++                std::printf("      [block 0 graph: %d nodes, ends at %s]\n", b1.nodes, fng_g_out_op(b1.g));
++                const float * b1o = nullptr;
++                if (vit_run(b1, img, tb, &b1o, err)) {
++                    report("block 0", compare(b1o, cur.data(), size_t(P), width), 5e-3);
++                } else {
++                    std::printf("      block 0 graph: %s\n", err.c_str());
++                }
++                vit_free(b1);
++            }
++            for (int32_t b = 1; b < blocks; ++b) {
++                ref::block(hw.blk[size_t(b)], cur, img.gw, img.gh, eps, threads);
++            }
++            vit_graph bl = vit_build(enc, fw, eps, img.gw, img.gh, VIT_BLOCKS, rope_mode, err);
++            if (bl.g) {
++                std::printf("      [blocks graph: %d nodes, ends at %s]\n", bl.nodes, fng_g_out_op(bl.g));
++                const float * bo2 = nullptr;
++                if (vit_run(bl, img, tb, &bo2, err)) {
++                    // the bar here is the whole 27-block chain, so it is the synthetic-block bar scaled by
++                    // nothing: quote the encoder-wide bar and say so rather than inventing one.
++                    report_rel("27 blocks", compare(bo2, cur.data(), size_t(P), width), 2e-2, 5e-3);
++                } else {
++                    std::printf("      blocks graph: %s\n", err.c_str());
++                }
++                vit_free(bl);
++            }
++        }
++
++        // The engine's path, gated against the graph above rather than against the oracle: patch embed, then
++        // block ranges chained through the residual, then the merger alone - exactly what
++        // vision_service::advance_host runs out of a per-step budget. Same weights, same ops, so the two must
++        // agree to rounding: a drift in the range builder fails here instead of in a live read.
++        {
++            const int32_t   step = chunk;
++            std::vector<float>  res(size_t(P) * size_t(width));
++            std::vector<double> want(size_t(tok) * size_t(out_width));
++            const float *       whole = static_cast<const float *>(fng_g_out(full.g));
++            for (size_t i = 0; i < want.size(); ++i) {
++                want[i] = double(whole[i]);
++            }
++            bool          good = true;
++            vit_graph     emb  = vit_build(enc, fw, eps, img.gw, img.gh, VIT_EMBED, rope_mode, err);
++            const float * eo   = nullptr;
++            good = emb.g != nullptr && vit_run(emb, img, tb, &eo, err);
++            if (good) {
++                std::memcpy(res.data(), eo, res.size() * sizeof(float));
++            }
++            for (int32_t c = 0; good && c * step < blocks; ++c) {
++                const int32_t lo = c * step, hi = std::min(blocks, (c + 1) * step);
++                vit_graph     rg = vit_build_range(enc, fw, eps, img.gw, img.gh, lo, hi, err);
++                const float * ro = nullptr;
++                good             = rg.g != nullptr && vit_run_range(rg, res.data(), tb, &ro, err);
++                if (good) {
++                    std::memcpy(res.data(), ro, res.size() * sizeof(float));
++                }
++                vit_free(rg);
++            }
++            vit_graph     mg = vit_build_range(enc, fw, eps, img.gw, img.gh, -2, -2, err);
++            const float * mo = nullptr;
++            good             = good && mg.g != nullptr && vit_run_range(mg, res.data(), tb, &mo, err);
++            if (good) {
++                report("range chain (the engine's path)", compare(mo, want.data(), size_t(tok), out_width), 1e-4);
++            } else {
++                std::printf("      range chain: %s\n", err.c_str());
++            }
++            vit_free(emb);
++            vit_free(mg);
++        }
++
++        if (!want_ref) {
++            std::printf("      final oracle skipped (%d patches; FP64 reference costs minutes at this size)\n", P);
++            vit_free(full);
++            continue;
++        }
++        t0                  = clk::now();
++        const std::vector<double> ref = ref::encoder(hw, img, threads);
++        const double              ref_ms = ms_since(t0);
++        dist d = compare(mine.data(), ref.data(), size_t(tok), out_width);
++        std::printf("      oracle %8.0f ms (%.0fx ggml warm) | worst token %d\n", ref_ms, ref_ms / warm_ms, d.worst);
++        report_rel("full encoder", d, 2e-2, 5e-3);
++        vit_free(full);
++    }
++
++    fng_enc_destroy(enc);
++    // --cpus verification: the encoding thread's own mask read back while confined, then every thread's mask in
++    // this process. Worker rows that still read the full range are the OpenMP runtime ignoring placement --
++    // which is the failure mode that made an OMP_PLACES-based version of this knob measure inert.
++    if (cpus > 0) {
++        std::printf("placement observed (--cpus %d asked): encoding thread: %s\n", cpus, aff.observed().c_str());
++        for (const auto & m : observed_masks()) {
++            std::printf("  allowed: %s\n", m.c_str());
++        }
++    }
++    std::printf("done in %.1f s\n", ms_since(t_start) / 1000.0);
++    return 0;
++}
+diff --git a/fn/vision/host_affinity.cpp b/fn/vision/host_affinity.cpp
+new file mode 100644
+index 0000000..7bbf903
+--- /dev/null
++++ b/fn/vision/host_affinity.cpp
+@@ -0,0 +1,255 @@
++// VISH (--fnfl-vision-host-cpus N): see host_affinity.h for what this does and for the two limits that make
++// it a measured knob rather than a promise.
++#include "fn/vision/host_affinity.h"
++
++
++#include <algorithm>
++#include <cctype>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <sched.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#include <set>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace fn {
++namespace vision {
++namespace host {
++namespace {
++
++// "0-7,16,20-23" -> {0..7, 16, 20..23}. Anything unparsable yields an empty set, which callers treat as
++// "no information", never as "nowhere to run".
++std::set<int> parse_cpu_list(const std::string & s) {
++    std::set<int> out;
++    size_t        i = 0;
++    while (i < s.size()) {
++        while (i < s.size() && !std::isdigit(unsigned(s[i]))) {
++            ++i;
++        }
++        if (i >= s.size()) {
++            break;
++        }
++        int lo = 0;
++        while (i < s.size() && std::isdigit(unsigned(s[i]))) {
++            lo = lo * 10 + (s[i++] - '0');
++        }
++        int hi = lo;
++        if (i < s.size() && s[i] == '-') {
++            ++i;
++            hi = 0;
++            while (i < s.size() && std::isdigit(unsigned(s[i]))) {
++                hi = hi * 10 + (s[i++] - '0');
++            }
++        }
++        for (int c = lo; c <= hi && c < 4096; ++c) {
++            out.insert(c);
++        }
++    }
++    return out;
++}
++
++std::string read_file(const char * path) {
++    std::ifstream f(path);
++    if (!f) {
++        return std::string();
++    }
++    std::string line;
++    std::getline(f, line);   // stream first, then the string: the other order is not a getline
++    return line;
++}
++
++// The value of a "Field: value" line in a /proc file, or "" if the file or the field is missing.
++std::string proc_field(const char * path, const char * field) {
++    std::ifstream f(path);
++    std::string   line;
++    const size_t  n = std::strlen(field);
++    while (std::getline(f, line)) {
++        if (line.rfind(field, 0) == 0) {
++            return line.size() > n ? line.substr(n) : std::string();
++        }
++    }
++    return std::string();
++}
++
++// One entry per physical core we can actually run on: its (package, core) id and the lowest CPU number
++// among its siblings, plus the rest of the siblings we are allowed to use.
++struct core {
++    int32_t pkg = 0, id = 0, primary = -1;
++    std::vector<int> siblings;
++};
++
++}  // namespace
++
++void request_cores(int32_t n, std::string & note, std::vector<int> & places) {
++    note.clear();
++    places.clear();
++    if (n <= 0) {
++        return;
++    }
++    if (const char * have = std::getenv("OMP_PLACES"); have != nullptr && have[0] != '\0') {
++        note = "kept the environment's OMP_PLACES=";
++        note += have;
++        return;
++    }
++    const std::set<int> allowed = parse_cpu_list(proc_field("/proc/self/status", "Cpus_allowed_list:"));
++    if (allowed.empty()) {
++        note = "asked for ";
++        note += std::to_string(n);
++        note += " cores but could not read Cpus_allowed_list; threads go where the OS puts them";
++        return;
++    }
++
++    // Distinct physical cores first: two threads on one core's two siblings do the work of about 1.15
++    // cores, which is the difference between 8 and 16 threads on an 8-core box measuring slower, not faster.
++    std::vector<core> cores;
++    for (const int c : allowed) {
++        const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
++        const std::string sib  = read_file((base + "thread_siblings_list").c_str());
++        const std::string cid  = read_file((base + "core_id").c_str());
++        const std::string pkg  = read_file((base + "physical_package_id").c_str());
++        if (sib.empty() || cid.empty()) {
++            note = "asked for ";
++            note += std::to_string(n);
++            note += " cores but /sys/devices/system/cpu topology is not readable here";
++            return;
++        }
++        core one;
++        one.id   = std::atoi(cid.c_str());
++        one.pkg  = pkg.empty() ? 0 : std::atoi(pkg.c_str());
++        one.primary = c;
++        for (const int s : parse_cpu_list(sib)) {
++            if (allowed.count(s)) {
++                one.siblings.push_back(s);
++            }
++        }
++        std::sort(one.siblings.begin(), one.siblings.end());
++        bool same = false;
++        for (auto & o : cores) {
++            if (o.pkg == one.pkg && o.id == one.id) {
++                same = true;
++                break;
++            }
++        }
++        if (!same) {
++            cores.push_back(std::move(one));
++        }
++    }
++    std::sort(cores.begin(), cores.end(), [](const core & a, const core & b) {
++        return a.pkg != b.pkg ? a.pkg < b.pkg : a.id < b.id;
++    });
++
++    for (const core & c : cores) {
++        if (int(places.size()) >= n) {
++            break;
++        }
++        places.push_back(c.primary);
++    }
++    // More threads than whole cores: fill in the siblings we are allowed to use rather than stack threads.
++    for (const core & c : cores) {
++        if (int(places.size()) >= n) {
++            break;
++        }
++        for (const int s : c.siblings) {
++            if (s != c.primary && !std::count(places.begin(), places.end(), s)) {
++                places.push_back(s);
++                if (int(places.size()) >= n) {
++                    break;
++                }
++            }
++        }
++    }
++    std::sort(places.begin(), places.end());
++
++    std::ostringstream list;
++    for (size_t i = 0; i < places.size(); ++i) {
++        list << (i ? "," : "") << places[i];
++    }
++    // No OMP_PLACES here: libgomp read its environment before this function could run, which is exactly how the
++    // first version of this knob measured inert. The mask is applied by core_scope, on the encoding thread.
++    note = "asked for ";
++    note += std::to_string(places.size());
++    note += " cores (";
++    note += list.str();
++    note += ") via sched_setaffinity on the encoding thread for the duration of each encode, restored after it; "
++           "OpenMP worker threads inherit that mask";
++}
++
++std::vector<std::string> observed_masks() {
++    std::vector<std::string> out;
++    // /proc/self/task is a directory, not a file: an ifstream over it yields nothing, which is what this function
++    // used to do — it printed "observed:" with no rows in a process that had eight worker threads alive.
++    std::error_code             ec;
++    std::vector<std::string>    tids;
++    for (const auto & e : std::filesystem::directory_iterator("/proc/self/task", ec)) {
++        std::string n = e.path().filename().string();
++        if (!n.empty() && std::all_of(n.begin(), n.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; })) {
++            tids.push_back(std::move(n));
++        }
++    }
++    std::sort(tids.begin(), tids.end(), [](const std::string & a, const std::string & b) {
++        return std::strtoull(a.c_str(), nullptr, 10) < std::strtoull(b.c_str(), nullptr, 10);
++    });
++    for (const auto & tid : tids) {
++        const std::string path = "/proc/self/task/" + tid + "/status";
++        const std::string m    = proc_field(path.c_str(), "Cpus_allowed_list:");
++        if (!m.empty()) {
++            out.push_back(tid + " " + m);
++        }
++        if (out.size() >= 96) {  // a 96-thread process is not the thing we are checking here
++            break;
++        }
++    }
++    return out;
++}
++
++core_scope::core_scope(int32_t n, const std::vector<int> & places) {
++    if (n <= 0 || places.empty()) {
++        return;  // --fnfl-vision-host-cpus unset: the thread keeps whatever the OS gave it
++    }
++    cpu_set_t want, allowed;
++    CPU_ZERO(&want);
++    CPU_ZERO(&allowed);
++    for (const int c : places) {
++        if (c >= 0 && c < CPU_SETSIZE) {
++            CPU_SET(c, &want);
++        }
++    }
++    if (CPU_COUNT(&want) == 0 || sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
++        note_ = "cores: could not read this thread's cpu mask";
++        return;
++    }
++    CPU_AND(&want, &want, &allowed);  // a container that already took some cores away wins; we intersect, not fight
++    if (CPU_COUNT(&want) == 0) {
++        note_ = "cores: every requested core is outside this process's cpu mask";
++        return;
++    }
++    saved_ = allowed;
++    if (sched_setaffinity(0, sizeof(want), &want) != 0) {
++        note_    = "cores: sched_setaffinity failed";
++        return;
++    }
++    on_   = true;
++    note_ = "confined the encoding thread to " + std::to_string(int(CPU_COUNT(&want))) + " cores";
++    // Read our own mask back while confined. This is the only evidence that survives the OpenMP runtime
++    // ignoring OMP_PLACES, and it is the number the load banner and the drive test print.
++    const std::string tid = std::to_string(long(syscall(SYS_gettid)));
++    seen_               = "tid " + tid + " -> " + proc_field(("/proc/self/task/" + tid + "/status").c_str(), "Cpus_allowed_list:");
++}
++
++core_scope::~core_scope() {
++    if (on_) {
++        // The encode is over. Hand the thread back: in the engine this is the queue worker that steps every
++        // other slot, and a mask left behind here would tax decode between images.
++        sched_setaffinity(0, sizeof(saved_), &saved_);
++    }
++}
++
++}  // namespace host
++}  // namespace vision
++}  // namespace fn
+diff --git a/fn/vision/host_affinity.h b/fn/vision/host_affinity.h
+new file mode 100644
+index 0000000..0cac7aa
+--- /dev/null
++++ b/fn/vision/host_affinity.h
+@@ -0,0 +1,63 @@
++#pragma once
++
++// VISH (--fnfl-vision-host-cpus N): which cores the host image encoder is allowed to use.
++//
++// The mechanism is sched_setaffinity on the thread that starts the encode, for the duration of the encode, not
++// an environment variable. This build's CPU backend is threaded with OpenMP (the pinned ggml has no pool of its
++// own: ggml_backend_cpu_set_n_threads only stores a count, and the parallel work is `#pragma omp` in ggml-cpu),
++// and libgomp reads OMP_PLACES / OMP_PROC_BIND when the library initialises, before main has a chance to set
++// them. We learned that the hard way: an earlier version of this file exported OMP_PLACES at encoder-init time
++// and the verification read-back showed every thread still allowed 0-15, with identical encode times at 4, 8
++// and 16 cores asked for.
++//
++// Confining the calling thread is enough because an OpenMP team inherits the affinity of the thread that
++// creates it. Restoring on the way out matters as much as confining: in the engine, the thread that drives an
++// encode is the queue worker that steps every other slot, and leaving it pinned would tax decode even between
++// images.
++//
++// Cores are chosen from /sys/devices/system/cpu topology, distinct physical cores before their SMT siblings,
++// and intersected with the mask this thread is already allowed to run on -- a container that has already taken
++// some cores away wins, and we say so in the note rather than failing the load. An operator who set placement
++// themselves is not overridden: N = 0 (the default) does nothing at all.
++
++#include <sched.h>
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace fn::vision {
++namespace host {
++
++// Ask for N cores (0: nothing to do). `note` gets a one-line summary for the banner; `places` gets the CPU
++// numbers to confine to. Never fails a load: a box without /sys topology just gets a note saying so.
++void request_cores(int32_t n, std::string & note, std::vector<int> & places);
++
++// Confine the calling thread to `places` for the lifetime of the scope, then put its mask back. n <= 0 or an
++// empty place list is a no-op, which is what an unset --fnfl-vision-host-cpus looks like by the time a host
++// encode runs. note() says what it did or why it did not; observed() is this thread's own mask read back from
++// /proc while confined, which is the only proof the operator's number took effect.
++class core_scope {
++public:
++    core_scope() = default;
++    core_scope(int32_t n, const std::vector<int> & places);
++    core_scope(const core_scope &)            = delete;
++    core_scope & operator=(const core_scope &) = delete;
++    ~core_scope();
++
++    bool                 applied() const { return on_; }
++    const std::string &  note() const { return note_; }
++    const std::string &  observed() const { return seen_; }
++
++private:
++    cpu_set_t   saved_{};
++    bool        on_ = false;
++    std::string note_, seen_;
++};
++
++// Verification, not policy: the affinity mask of every thread in this process, as "tid 0-7,16" style rows.
++// A caller that asked for cores can check whether any thread actually landed on them.
++std::vector<std::string> observed_masks();
++
++}  // namespace host
++}  // namespace fn::vision
+diff --git a/fn/vision/host_encode.h b/fn/vision/host_encode.h
+new file mode 100644
+index 0000000..79f0f06
+--- /dev/null
++++ b/fn/vision/host_encode.h
+@@ -0,0 +1,56 @@
++#pragma once
++
++// M1 spike (2026-11-30): the host half of a CPU vision encoder. The engine already loads every projector tensor into
++// host memory (weights.h host_weights) and uploads it to the cards; this is the path that keeps it here. Semantics are
++// the oracle's (vision_ref.h), numerics are F32 with OpenBLAS, and nothing here knows CUDA, the slots or the split.
++
++#include "fn/vision/image.h"   // prepared, patch_vals
++#include "fn/vision/weights.h"  // host_weights, bf16_f32
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace fn::vision::host {
++
++// M1's BLAS spike (host_encode.cpp / m1_bench.cpp) is not part of the build and is not in this header: the
++// engine's path is the graphs in host_vision.cpp, and the encoder needs only the weight conversion below.
++
++// the whole file widened to F32 once: 0.85 GiB of BF16 becomes ~1.7 GiB of F32, and every product is a plain sgemm
++struct enc_block {
++    std::vector<float>   ln1_w, ln1_b, qkv_b, o_b, ln2_w, ln2_b, up_b, down_b;
++    std::vector<uint8_t> qkv, o, up, down;  // [n][k] as F32 or as F16, per enc_weights::f16: qkv [3456][1152],
++                                           // o [1152][1152], up [4304][1152], down [1152][4304]
++};
++
++// The weights the host graphs multiply, widened once at load. f32 is the default and what the encoder has
++// always done (0.85 GiB of BF16 becomes ~1.7 GiB of F32, and every product is a plain F32 matmul). f16 keeps
++// the six big operands half-width instead -- the projector's BF16 arrays converted to F16, dotted against the
++// same F32 activations by ggml's own F16x32 path -- for half the pinned bytes on the box that holds them.
++// Bias, LayerNorm gain, the patch embedding and the position table are F32 either way: they are small, and
++// the patch kernel and rope read them directly.
++struct enc_weights {
++    bool f16 = false;  // width of the big matmul operands in `blk`, mm0 and mm2
++
++    // What the width change actually cost, measured over every element of the six converted operands at load.
++    // The per-element worst case is not the gate: a weight of 1e-6 legitimately loses relative precision below
++    // F16's smallest normal (6.1e-5), where the spacing is fixed at 2^-24, and a projector has thousands of
++    // those. The number that says something about the model is the error's share of the weight set's own energy.
++    double conv_worst = 0.0;    // largest relative movement of a single weight
++    double conv_rel_l2 = 0.0;   // sqrt(sum Δ²) / sqrt(sum w²) over the converted operands
++    size_t conv_over = 0;       // weights moved by more than 1e-3 relative
++    size_t conv_tiny = 0;       // weights below F16's smallest normal: subnormal spacing is what costs
++    size_t conv_n = 0;          // elements measured
++
++    std::vector<float>   patch, patch_b, pos;
++    std::vector<enc_block> blk;
++    std::vector<float>   post_w, post_b, mm0_b, mm2_b;
++    std::vector<uint8_t> mm0, mm2;
++};
++
++// f16 == false reproduces the historical widening exactly. With f16, the conversion is checked against its
++// own round-trip and refuses anything that loses more than 1e-3 relative, so a broken converter is a load
++// error rather than a quiet accuracy hit.
++bool convert_weights(const host_weights & w, enc_weights & f, std::string & err, bool f16 = false);
++
++}  // namespace fn::vision::host
+diff --git a/fn/vision/host_vision.cpp b/fn/vision/host_vision.cpp
+new file mode 100644
+index 0000000..3492342
+--- /dev/null
++++ b/fn/vision/host_vision.cpp
+@@ -0,0 +1,610 @@
++// M2 spike encoder: FNFL's Qwen3-VL projector as one upstream-ggml CPU graph. Semantics are the oracle's
++// (see host_vision.h); weights are the F32 copies convert_weights produced, wrapped not copied.
++//
++// Layouts, stated once because everything else follows from them. A ggml tensor's ne[0] is the fastest
++// axis, so:
++//   patch rows       (768, P)    prepared.rows is [p][c] with c fastest           -> wraps directly
++//   position table   (1152, P)   built here as [p][c] with c fastest
++//   rope tables      (36, 1, P)  built here as [p][i] with i fastest; ne[1]=1 broadcasts over heads
++//   a weight [n][k]  (k, n)      convert_weights' arrays are row-major out-major, so ne0 = input dim,
++//                                which is exactly what ggml_mul_mat(a, x) wants (C = a^T * x)
++//   a head tensor    (72, 16, P) strided views out of qkv (3456, P), the way qwen3vl.cpp does it
++#include "fn/vision/host_vision.h"
++
++#include "fn/vision/host_affinity.h"  // VISH: --fnfl-vision-host-cpus
++#include "fn/vision/profile.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++
++namespace fn::vision::host {
++namespace {
++
++constexpr int32_t WD  = width;        // 1152
++constexpr int32_t HD  = head_dim;     // 72
++constexpr int32_t NH  = heads;        // 16
++constexpr int32_t QKV = qkv_width;    // 3456
++constexpr int32_t FF  = ffn;          // 4304 (the device kernel pads to 4320; the oracle does not)
++constexpr int32_t MG  = merged;       // 4608
++constexpr int32_t OU  = out_width;    // 2560
++constexpr int32_t NB  = blocks;       // 27
++constexpr size_t  F4  = sizeof(float);
++
++// merge-group patch order, identical to M1's and to the oracle's loop nest: four patches per token, in
++// (dy, dx) order, tokens in raster order across gw/2 columns.
++inline void grid_of(int32_t p, int32_t gw, int32_t & gx, int32_t & gy) {
++    const int32_t g = p / 4, s = p % 4;
++    gx = 2 * (g % (gw / 2)) + s % 2;
++    gy = 2 * (g / (gw / 2)) + s / 2;
++}
++
++}  // namespace
++
++bool build_tables(const enc_weights & w, const prepared & img, vit_tables & t, std::string & err) {
++    const int32_t gw = img.gw, gh = img.gh;
++    if (gw <= 1 || gh <= 1 || (gw % 2) || (gh % 2) || w.pos.size() < size_t(pos_side) * pos_side * WD) {
++        err = "build_tables: degenerate grid or short position table";
++        return false;
++    }
++    const size_t P = size_t(gw) * size_t(gh);
++    t.pos.assign(P * size_t(WD), 0.f);
++    t.cosb.assign(P * size_t(HD / 2), 0.f);
++    t.sinb.assign(P * size_t(HD / 2), 0.f);
++
++    // aligned-corner bilinear resize of the learned 48x48 table, per patch: vision_ref.cpp's pos_resize,
++    // expressed at the patch (its merge-group ordering comes from grid_of).
++    for (int32_t p = 0; p < int32_t(P); ++p) {
++        int32_t gx, gy;
++        grid_of(p, gw, gx, gy);
++        const double sx = double(gx) * double(pos_side - 1) / double(gw - 1);
++        const double sy = double(gy) * double(pos_side - 1) / double(gh - 1);
++        int32_t      x0 = int32_t(std::floor(sx)), y0 = int32_t(std::floor(sy));
++        const int32_t x1 = std::min(x0 + 1, pos_side - 1), y1 = std::min(y0 + 1, pos_side - 1);
++        x0 = std::min(x0, pos_side - 1);
++        y0 = std::min(y0, pos_side - 1);
++        const double dx = std::min(std::max(sx - double(x0), 0.0), 1.0);
++        const double dy = std::min(std::max(sy - double(y0), 0.0), 1.0);
++        const float *r00 = w.pos.data() + (size_t(y0) * pos_side + size_t(x0)) * WD;
++        const float *r01 = w.pos.data() + (size_t(y0) * pos_side + size_t(x1)) * WD;
++        const float *r10 = w.pos.data() + (size_t(y1) * pos_side + size_t(x0)) * WD;
++        const float *r11 = w.pos.data() + (size_t(y1) * pos_side + size_t(x1)) * WD;
++        float       *o   = t.pos.data() + p * size_t(WD);
++        for (int32_t c = 0; c < WD; ++c) {
++            const double a = (1.0 - dy) * ((1.0 - dx) * double(r00[c]) + dx * double(r01[c]));
++            const double b = dy * ((1.0 - dx) * double(r10[c]) + dx * double(r11[c]));
++            o[c] = float(a + b);
++        }
++    }
++
++    // rope: pair i uses theta = pos * 10000^(-i/18), pairs 0-17 keyed on the grid row, 18-35 on the
++    // column. One cos/sin per pair per patch, which is what the graph multiplies by.
++    for (int32_t p = 0; p < int32_t(P); ++p) {
++        int32_t gx, gy;
++        grid_of(p, gw, gx, gy);
++        for (int32_t i = 0; i < HD / 2; ++i) {
++            const int32_t on_y = i < rope_pairs;
++            const double  pos  = double(on_y ? gy : gx);
++            const double  th   = pos * std::pow(10000.0, -double(i % rope_pairs) / double(rope_pairs));
++            t.cosb[size_t(p) * size_t(HD / 2) + size_t(i)] = float(std::cos(th));
++            t.sinb[size_t(p) * size_t(HD / 2) + size_t(i)] = float(std::sin(th));
++        }
++    }
++    (void)err;
++    return true;
++}
++
++namespace {
++
++// Rotary exactly as vision_ref.cpp applies it: pairs (i, i+36) with the same cos/sin in both directions,
++//   lo' = lo*c - hi*s   hi' = lo*s + hi*c
++// The halves are strided views of a (72, 16, P) head tensor, and the result is JOINED BY CONCAT, not
++// written into a preallocated buffer. That distinction was this spike's costliest bug: fng_a4d makes a
++// leaf, ggml_build_forward_expand stops its walk at leaves, so 54 rope subgraphs written into such a
++// leaf by ggml_cpy were unreachable from the output - never added to the graph, never executed, and
++// flash read 54 uninitialized buffers (which is also why the allocator could not reuse them).
++// concat(nlo, nhi, 0) produces (72, 16, P) with d fastest, then h, then p: exactly the head layout
++// flash_attn_ext wants, with a real producer edge and a real lifetime.
++fng_t rope_head(fng_g_t g, fng_t h, fng_t ct, fng_t st, int64_t P, int & nodes) {
++    const size_t hs = size_t(HD) * F4;    // one head's stride in the source layout
++    const size_t ps = size_t(QKV) * F4;   // qkv's patch stride: the halves inherit it
++    // flash_attn_ext's axes are positional (ggml.h:2264-2268): q/k/v are [d, tokens, head, 1]. So a head is
++    // a view whose ne1 is the patch axis (stride = qkv's row) and whose ne2 is the head axis (stride = one
++    // head). Getting this backwards is not a type error: the kernel happily reads n_batch=16, n_head=1200
++    // and attends across the wrong axis, which is how this spike lost parity for as long as it did.
++    fng_t lo  = fng_view_3d(g, h, HD / 2, P, NH, ps, hs, 0);
++    fng_t hi  = fng_view_3d(g, h, HD / 2, P, NH, ps, hs, (HD / 2) * F4);
++    if (!lo || !hi) {
++        return nullptr;
++    }
++    fng_t nlo = fng_sub(g, fng_mul(g, lo, ct), fng_mul(g, hi, st));
++    fng_t nhi = fng_add(g, fng_mul(g, lo, st), fng_mul(g, hi, ct));
++    if (!nlo || !nhi) {
++        return nullptr;
++    }
++    fng_t rot = fng_concat(g, nlo, nhi, 0);
++    if (!rot) {
++        return nullptr;
++    }
++    nodes += 8;
++    return rot;
++}
++
++fng_t layer_norm(fng_g_t g, fng_t x, fng_t gamma_b1, fng_t beta_b1, float eps) {
++    fng_t n = fng_norm(g, x, eps);                        // mean/var/scale only, no affine
++    if (!n) {
++        return nullptr;
++    }
++    fng_t s = fng_mul(g, n, gamma_b1);                    // gamma broadcasts over patches
++    if (!s) {
++        return nullptr;
++    }
++    return fng_add(g, s, beta_b1);
++}
++
++// The width of the six big matmul operands, as ggml needs to be told. Bias, LayerNorm gain, the patch
++// kernel and the position table are F32 whatever this returns; only the operands below follow the flag.
++static int wtype(const enc_weights & w) {
++    return w.f16 ? FNG_T_F16 : FNG_T_F32;
++}
++
++}  // namespace
++
++vit_graph vit_build(fng_enc_t e, const enc_weights & w, double eps, int32_t gw, int32_t gh, int stage,
++                    int rope_mode, std::string & err) {
++    vit_graph vg;
++    vg.gw = gw;
++    vg.gh = gh;
++    vg.stage = stage;
++    vg.rope_mode = rope_mode;
++
++    const int64_t P   = int64_t(gw) * int64_t(gh);
++    const float   kqs = float(1.0 / std::sqrt(double(HD)));
++
++    if (!(vg.g = fng_g_begin(e, 8192))) {
++        err = fng_enc_error(e);
++        return vg;
++    }
++
++    // ---- weights (wrapped, caller-owned) ----
++    fng_t w_patch = fng_w2d(e, FNG_T_F32, 768, WD, w.patch.data(), "v.patch");
++    fng_t b_patch = fng_w1d(e, FNG_T_F32, WD, w.patch_b.data(), "v.patch_b");
++    fng_t w_post  = fng_w1d(e, FNG_T_F32, WD, w.post_w.data(), "v.post_w");
++    fng_t b_post  = fng_w1d(e, FNG_T_F32, WD, w.post_b.data(), "v.post_b");
++    fng_t w_mm0   = fng_w2d(e, wtype(w), MG, MG, w.mm0.data(), "v.mm0");
++    fng_t b_mm0   = fng_w1d(e, FNG_T_F32, MG, w.mm0_b.data(), "v.mm0_b");
++    fng_t w_mm2   = fng_w2d(e, wtype(w), MG, OU, w.mm2.data(), "v.mm2");
++    fng_t b_mm2   = fng_w1d(e, FNG_T_F32, OU, w.mm2_b.data(), "v.mm2_b");
++
++    // ---- inputs (wrapped per run with fng_set_data) ----
++    if (!(vg.in_rows = fng_g_inp2d(vg.g, FNG_T_F32, 768, P, w.patch.data())) ||
++        !(vg.in_pos = fng_g_inp2d(vg.g, FNG_T_F32, WD, P, w.pos.data())) ||
++        (rope_mode == 0 &&
++         (!(vg.in_cos = fng_g_inp3d(vg.g, FNG_T_F32, HD / 2, P, 1, w.pos.data())) ||
++          !(vg.in_sin = fng_g_inp3d(vg.g, FNG_T_F32, HD / 2, P, 1, w.pos.data()))))) {
++        err = fng_enc_error(e);
++        return vg;
++    }
++
++    // ---- patch embed: conv3d(k=2) collapsed to one matmul from 768, plus bias and positions ----
++    fng_t x = fng_mul_mat(vg.g, w_patch, vg.in_rows);
++    x       = x ? fng_add(vg.g, x, b_patch) : nullptr;
++    x       = x ? fng_add(vg.g, x, vg.in_pos) : nullptr;
++    if (!x) {
++        err = fng_enc_error(e);
++        return vg;
++    }
++    if (stage == VIT_EMBED) {
++        if (!fng_g_finish(vg.g, x)) {
++            err = fng_enc_error(e);
++        }
++        vg.nodes = fng_g_nodes(vg.g);
++        vg.bytes = fng_g_bytes(vg.g);
++        return vg;
++    }
++
++    int nodes = 0;
++    for (int32_t b = 0; b < NB; ++b) {
++        const enc_block & B = w.blk[size_t(b)];
++        fng_t gw1 = fng_w1d(e, FNG_T_F32, WD, B.ln1_w.data(), "ln1w");
++        fng_t gb1 = fng_w1d(e, FNG_T_F32, WD, B.ln1_b.data(), "ln1b");
++        fng_t gw2 = fng_w1d(e, FNG_T_F32, WD, B.ln2_w.data(), "ln2w");
++        fng_t gb2 = fng_w1d(e, FNG_T_F32, WD, B.ln2_b.data(), "ln2b");
++        fng_t wq  = fng_w2d(e, wtype(w), WD, QKV, B.qkv.data(), "qkvw");
++        fng_t bq  = fng_w1d(e, FNG_T_F32, QKV, B.qkv_b.data(), "qkvb");
++        fng_t wo  = fng_w2d(e, wtype(w), WD, WD, B.o.data(), "ow");
++        fng_t bo  = fng_w1d(e, FNG_T_F32, WD, B.o_b.data(), "ob");
++        fng_t wu  = fng_w2d(e, wtype(w), WD, FF, B.up.data(), "upw");
++        fng_t bu  = fng_w1d(e, FNG_T_F32, FF, B.up_b.data(), "upb");
++        fng_t wd  = fng_w2d(e, wtype(w), FF, WD, B.down.data(), "dnw");
++        fng_t bd  = fng_w1d(e, FNG_T_F32, WD, B.down_b.data(), "dnb");
++
++        // pre-attn norm, qkv, bias
++        fng_t n1  = layer_norm(vg.g, x, gw1, gb1, float(eps));
++        fng_t qkv = n1 ? fng_mul_mat(vg.g, wq, n1) : nullptr;
++        qkv       = qkv ? fng_add(vg.g, qkv, bq) : nullptr;
++        if (!qkv) {
++            err = fng_enc_error(e);
++            return vg;
++        }
++        if (stage == VIT_QKV) {
++            if (!fng_g_finish(vg.g, qkv)) {
++                err = fng_enc_error(e);
++            }
++            vg.nodes = fng_g_nodes(vg.g);
++            vg.bytes = fng_g_bytes(vg.g);
++            return vg;
++        }
++        // 16 heads x 72 as strided views: (d, h, p) out of (c = h*72 + d, p). Same recipe as
++        // tools/mtmd/models/qwen3vl.cpp:85-97, which is what makes the split free - but in the axis order
++        // flash_attn_ext documents, [d, tokens, head]: ne1 is the patch axis, ne2 the head axis.
++        const size_t hs = size_t(HD) * F4, ps = size_t(QKV) * F4;
++        fng_t Q = fng_view_3d(vg.g, qkv, HD, P, NH, ps, hs, 0);
++        fng_t K = fng_view_3d(vg.g, qkv, HD, P, NH, ps, hs, size_t(WD) * F4);
++        fng_t V = fng_view_3d(vg.g, qkv, HD, P, NH, ps, hs, 2 * size_t(WD) * F4);
++        if (!Q || !K || !V) {
++            err = fng_enc_error(e);
++            return vg;
++        }
++        if (rope_mode == 0) {
++            Q = rope_head(vg.g, Q, vg.in_cos, vg.in_sin, P, nodes);
++            K = rope_head(vg.g, K, vg.in_cos, vg.in_sin, P, nodes);
++            if (!Q || !K) {
++                err = fng_enc_error(e);
++                return vg;
++            }
++        }
++        // attention, then the head-major (d, h, p) result flattened back to channels: contiguous order
++        // is d fastest then h then p, which is exactly (c = h*72 + d, p), so a reshape finishes it.
++        fng_t ac = fng_cont(vg.g, fng_flash_attn(vg.g, Q, K, V, kqs));
++        fng_t at = ac ? fng_reshape_2d(vg.g, ac, WD, P) : nullptr;
++        fng_t o  = at ? fng_add(vg.g, fng_mul_mat(vg.g, wo, at), bo) : nullptr;
++        x        = o ? fng_add(vg.g, x, o) : nullptr;   // residual
++        if (!x) {
++            err = fng_enc_error(e);
++            return vg;
++        }
++        if (stage == VIT_ATTN && b == 0) {
++            // stop exactly where the attention half ends: rope -> flash -> A1 reshape -> o-proj -> residual.
++            if (!fng_g_finish(vg.g, x)) {
++                err = fng_enc_error(e);
++            }
++            vg.nodes = fng_g_nodes(vg.g);
++            vg.bytes = fng_g_bytes(vg.g);
++            return vg;
++        }
++        // post-attn norm + FFN (gelu is the tanh form the oracle uses)
++        fng_t n2 = layer_norm(vg.g, x, gw2, gb2, float(eps));
++        fng_t up = n2 ? fng_add(vg.g, fng_mul_mat(vg.g, wu, n2), bu) : nullptr;
++        fng_t gl = up ? fng_gelu(vg.g, up) : nullptr;
++        fng_t dn = gl ? fng_add(vg.g, fng_mul_mat(vg.g, wd, gl), bd) : nullptr;
++        x        = dn ? fng_add(vg.g, x, dn) : nullptr;
++        if (!x) {
++            err = fng_enc_error(e);
++            return vg;
++        }
++        nodes += 45;
++        if (stage == VIT_BLOCK1 && b == 0) {
++            if (!fng_g_finish(vg.g, x)) {
++                err = fng_enc_error(e);
++            }
++            vg.nodes = fng_g_nodes(vg.g);
++            vg.bytes = fng_g_bytes(vg.g);
++            return vg;
++        }
++    }
++
++    if (stage == VIT_BLOCKS) {
++        if (!fng_g_finish(vg.g, x)) {
++            err = fng_enc_error(e);
++        }
++        vg.nodes = fng_g_nodes(vg.g);
++        vg.bytes = fng_g_bytes(vg.g);
++        return vg;
++    }
++
++    // ---- merger: post_ln, 2x2 patch concat, mm0 / gelu / mm2 ----
++    fng_t post = layer_norm(vg.g, x, w_post, b_post, float(eps));
++    // (c, s, token): s (0..3 within the 2x2 group) steps one patch, a token steps four. contiguous
++    // order then puts c fastest then s then token, which is the oracle's lda=4608 concat.
++    fng_t mgv = post ? fng_view_3d(vg.g, post, WD, 4, P / 4, size_t(WD) * F4, size_t(WD) * 4 * F4, 0)
++                     : nullptr;
++    fng_t mgc = mgv ? fng_cont(vg.g, mgv) : nullptr;
++    fng_t mg  = mgc ? fng_reshape_2d(vg.g, mgc, MG, P / 4) : nullptr;
++    // NO LayerNorm on the merged row: ref::merger is post_ln -> mm0 -> gelu -> mm2, and the projector
++    // carries no merger-norm gain or bias. Normalizing a second time rescales every merged token, which is
++    // what made the encoder output diverge while every stage before it matched to 1e-7.
++    fng_t a   = mg ? fng_add(vg.g, fng_mul_mat(vg.g, w_mm0, mg), b_mm0) : nullptr;
++    fng_t ga  = a ? fng_gelu(vg.g, a) : nullptr;
++    fng_t out = ga ? fng_add(vg.g, fng_mul_mat(vg.g, w_mm2, ga), b_mm2) : nullptr;
++    if (!out) {
++        err = fng_enc_error(e);
++        return vg;
++    }
++    if (!fng_g_finish(vg.g, out)) {
++        err = fng_enc_error(e);
++    }
++    vg.nodes = fng_g_nodes(vg.g);
++    vg.bytes = fng_g_bytes(vg.g);
++    return vg;
++}
++
++void vit_free(vit_graph & vg) {
++    if (vg.g) {
++        fng_g_destroy(vg.g);
++        vg.g = nullptr;
++    }
++}
++
++bool vit_run(vit_graph & vg, prepared & img, const vit_tables & t, const float ** out, std::string & err) {
++    bool ok = vg.g != nullptr;
++    if (ok) {
++        ok = 0 == fng_set_data(vg.in_rows, img.rows.data()) && 0 == fng_set_data(vg.in_pos, t.pos.data());
++        if (vg.rope_mode == 0) {
++            ok = ok && 0 == fng_set_data(vg.in_cos, t.cosb.data()) && 0 == fng_set_data(vg.in_sin, t.sinb.data());
++        }
++    }
++    if (!ok || 0 != fng_g_run(vg.g)) {
++        err = err.empty() ? "vit_run failed" : err;
++        return false;
++    }
++    *out = static_cast<const float *>(fng_g_out(vg.g));
++    return *out != nullptr;
++}
++
++// ---- the engine's shape: a block range in, a block range out ----
++//
++// The block body below is a copy of vit_build's loop rather than a call into it, deliberately: the bench
++// proves this range API against the whole-encoder graph it already proved against the FP64 oracle - embed,
++// then three chunks chained through the residual, then the merger, must reproduce VIT_FULL - so a drift in
++// the copy fails a gate instead of shipping. first == -2 selects the merger alone.
++vit_graph vit_build_range(fng_enc_t e, const enc_weights & w, double eps, int32_t gw, int32_t gh,
++                         int32_t first, int32_t last, std::string & err) {
++    const bool    merge_only = first == -2;
++    vit_graph     vg;
++    vg.gw = gw;
++    vg.gh = gh;
++    vg.rope_mode = 0;
++    vg.stage       = merge_only ? VIT_MERGE : VIT_RANGE;
++    const int64_t P  = int64_t(gw) * int64_t(gh);
++    const float   kqs = float(1.0 / std::sqrt(double(HD)));
++    if (!(vg.g = fng_g_begin(e, 8192))) {
++        err = fng_enc_error(e);
++        return vg;
++    }
++
++    // the residual arrives as an input tensor; the placeholder pointer is rewired per run by vit_run_range
++    if (!(vg.in_res = fng_g_inp2d(vg.g, FNG_T_F32, WD, P, w.pos.data()))) {
++        err = fng_enc_error(e);
++        return vg;
++    }
++    fng_t x = vg.in_res;
++
++    if (!merge_only) {
++        if (!(vg.in_cos = fng_g_inp3d(vg.g, FNG_T_F32, HD / 2, P, 1, w.pos.data())) ||
++            !(vg.in_sin = fng_g_inp3d(vg.g, FNG_T_F32, HD / 2, P, 1, w.pos.data()))) {
++            err = fng_enc_error(e);
++            return vg;
++        }
++        int nodes = 0;
++        for (int32_t b = first; b < last; ++b) {
++            const enc_block & B = w.blk[size_t(b)];
++            fng_t gw1 = fng_w1d(e, FNG_T_F32, WD, B.ln1_w.data(), "ln1w");
++            fng_t gb1 = fng_w1d(e, FNG_T_F32, WD, B.ln1_b.data(), "ln1b");
++            fng_t gw2 = fng_w1d(e, FNG_T_F32, WD, B.ln2_w.data(), "ln2w");
++            fng_t gb2 = fng_w1d(e, FNG_T_F32, WD, B.ln2_b.data(), "ln2b");
++            fng_t wq  = fng_w2d(e, wtype(w), WD, QKV, B.qkv.data(), "qkvw");
++            fng_t bq  = fng_w1d(e, FNG_T_F32, QKV, B.qkv_b.data(), "qkvb");
++            fng_t wo  = fng_w2d(e, wtype(w), WD, WD, B.o.data(), "ow");
++            fng_t bo  = fng_w1d(e, FNG_T_F32, WD, B.o_b.data(), "ob");
++            fng_t wu  = fng_w2d(e, wtype(w), WD, FF, B.up.data(), "upw");
++            fng_t bu  = fng_w1d(e, FNG_T_F32, FF, B.up_b.data(), "upb");
++            fng_t wd  = fng_w2d(e, wtype(w), FF, WD, B.down.data(), "dnw");
++            fng_t bd  = fng_w1d(e, FNG_T_F32, WD, B.down_b.data(), "dnb");
++
++            fng_t n1  = layer_norm(vg.g, x, gw1, gb1, float(eps));
++            fng_t qkv = n1 ? fng_mul_mat(vg.g, wq, n1) : nullptr;
++            qkv       = qkv ? fng_add(vg.g, qkv, bq) : nullptr;
++            if (!qkv) {
++                err = fng_enc_error(e);
++                return vg;
++            }
++            const size_t hs = size_t(HD) * F4, ps = size_t(QKV) * F4;
++            fng_t      Q = fng_view_3d(vg.g, qkv, HD, P, NH, ps, hs, 0);
++            fng_t      K = fng_view_3d(vg.g, qkv, HD, P, NH, ps, hs, size_t(WD) * F4);
++            fng_t      V = fng_view_3d(vg.g, qkv, HD, P, NH, ps, hs, 2 * size_t(WD) * F4);
++            if (!Q || !K || !V) {
++                err = fng_enc_error(e);
++                return vg;
++            }
++            Q = rope_head(vg.g, Q, vg.in_cos, vg.in_sin, P, nodes);
++            K = rope_head(vg.g, K, vg.in_cos, vg.in_sin, P, nodes);
++            if (!Q || !K) {
++                err = fng_enc_error(e);
++                return vg;
++            }
++            fng_t ac = fng_cont(vg.g, fng_flash_attn(vg.g, Q, K, V, kqs));
++            fng_t at = ac ? fng_reshape_2d(vg.g, ac, WD, P) : nullptr;
++            fng_t o  = at ? fng_add(vg.g, fng_mul_mat(vg.g, wo, at), bo) : nullptr;
++            x        = o ? fng_add(vg.g, x, o) : nullptr;
++            if (!x) {
++                err = fng_enc_error(e);
++                return vg;
++            }
++            fng_t n2 = layer_norm(vg.g, x, gw2, gb2, float(eps));
++            fng_t up = n2 ? fng_add(vg.g, fng_mul_mat(vg.g, wu, n2), bu) : nullptr;
++            fng_t gl = up ? fng_gelu(vg.g, up) : nullptr;
++            fng_t dn = gl ? fng_add(vg.g, fng_mul_mat(vg.g, wd, gl), bd) : nullptr;
++            x        = dn ? fng_add(vg.g, x, dn) : nullptr;
++            if (!x) {
++                err = fng_enc_error(e);
++                return vg;
++            }
++            nodes += 45;
++        }
++        if (!fng_g_finish(vg.g, x)) {
++            err = fng_enc_error(e);
++        }
++        vg.nodes = fng_g_nodes(vg.g);
++        vg.bytes = fng_g_bytes(vg.g);
++        return vg;
++    }
++
++    // ---- merger alone: post_ln, the 2x2 concat, mm0 / gelu / mm2 ----
++    fng_t w_post = fng_w1d(e, FNG_T_F32, WD, w.post_w.data(), "v.post_w");
++    fng_t b_post = fng_w1d(e, FNG_T_F32, WD, w.post_b.data(), "v.post_b");
++    fng_t w_mm0  = fng_w2d(e, wtype(w), MG, MG, w.mm0.data(), "v.mm0");
++    fng_t b_mm0  = fng_w1d(e, FNG_T_F32, MG, w.mm0_b.data(), "v.mm0_b");
++    fng_t w_mm2  = fng_w2d(e, wtype(w), MG, OU, w.mm2.data(), "v.mm2");
++    fng_t b_mm2  = fng_w1d(e, FNG_T_F32, OU, w.mm2_b.data(), "v.mm2_b");
++    fng_t post   = layer_norm(vg.g, x, w_post, b_post, float(eps));
++    fng_t mgv    = post ? fng_view_3d(vg.g, post, WD, 4, P / 4, size_t(WD) * F4, size_t(WD) * 4 * F4, 0) : nullptr;
++    fng_t mgc    = mgv ? fng_cont(vg.g, mgv) : nullptr;
++    fng_t mg     = mgc ? fng_reshape_2d(vg.g, mgc, MG, P / 4) : nullptr;
++    fng_t a      = mg ? fng_add(vg.g, fng_mul_mat(vg.g, w_mm0, mg), b_mm0) : nullptr;
++    fng_t ga     = a ? fng_gelu(vg.g, a) : nullptr;
++    fng_t out    = ga ? fng_add(vg.g, fng_mul_mat(vg.g, w_mm2, ga), b_mm2) : nullptr;
++    if (!out) {
++        err = fng_enc_error(e);
++        return vg;
++    }
++    if (!fng_g_finish(vg.g, out)) {
++        err = fng_enc_error(e);
++    }
++    vg.nodes = fng_g_nodes(vg.g);
++    vg.bytes = fng_g_bytes(vg.g);
++    return vg;
++}
++
++bool vit_run_range(vit_graph & vg, const float * res, const vit_tables & t, const float ** out, std::string & err) {
++    bool ok = vg.g != nullptr && 0 == fng_set_data(vg.in_res, res);
++    if (ok && vg.stage != VIT_MERGE) {
++        ok = 0 == fng_set_data(vg.in_cos, t.cosb.data()) && 0 == fng_set_data(vg.in_sin, t.sinb.data());
++    }
++    if (!ok || 0 != fng_g_run(vg.g)) {
++        err = err.empty() ? "vit_run_range failed" : err;
++        return false;
++    }
++    *out = static_cast<const float *>(fng_g_out(vg.g));
++    return *out != nullptr;
++}
++
++// ---- encoder_host: the same embed / run_blocks / merge sequence vision_service drives enc_[2] with ----
++
++bool encoder_host::init(const enc_weights & w, double eps, int32_t threads, int32_t cpus, std::string & err) {
++    reset();
++    // Ask for cores before the backend exists: placement is read by the OpenMP runtime at the first parallel
++    // region, and the backend is what will run it.
++    request_cores(cpus, aff_note_, cpu_places_);
++    if (!(enc_ = fng_enc_create(threads))) {
++        err = "host vision: could not create the imported ggml CPU backend";
++        return false;
++    }
++    fw_      = &w;
++    eps_     = eps;
++    threads_ = threads;
++    cpus_    = cpus;   // applied per encode by vision_service's core_scope, not here
++    return true;
++}
++
++void encoder_host::reset() {
++    for (auto & kv : cache_) {
++        vit_free(kv.second);
++    }
++    cache_.clear();
++    graph_bytes_ = 0;
++    if (enc_ != nullptr) {
++        fng_enc_destroy(enc_);
++        enc_ = nullptr;
++    }
++    fw_ = nullptr;
++    aff_note_.clear();
++    cpu_places_.clear();
++    gw_ = gh_ = 0;
++    res_.clear();
++    tab_ = vit_tables();
++}
++
++vit_graph * encoder_host::cached(const encoder_host::key & k, std::string & err) {
++    for (auto & kv : cache_) {
++        if (kv.first == k) {
++            return &kv.second;
++        }
++    }
++    // one graph per (geometry, range); an agent's screenshots cluster at a handful of sizes, and the
++    // ranges repeat with them. Past the cap the oldest goes: it costs a rebuild (1 ms measured) rather
++    // than letting a stray image size pin a quarter gigabyte per graph on a box with 60 GiB free. The cap is
++    // 32 because VISH slices one block per read step, so a 27-block encoder wants 27 range graphs plus the
++    // patch-embed and merger graphs -- holding all of them beats rebuilding them every step.
++    if (cache_.size() >= 32) {
++        graph_bytes_ -= cache_.front().second.bytes;
++        vit_free(cache_.front().second);
++        cache_.erase(cache_.begin());
++    }
++    vit_graph vg = k.first == -1 ? vit_build(enc_, *fw_, eps_, k.gw, k.gh, VIT_EMBED, 0, err)
++                                 : vit_build_range(enc_, *fw_, eps_, k.gw, k.gh, k.first, k.last, err);
++    if (!vg.g) {
++        return nullptr;
++    }
++    graph_bytes_ += vg.bytes;
++    cache_.emplace_back(k, vg);
++    return &cache_.back().second;
++}
++
++bool encoder_host::embed(const prepared & img, std::string & err) {
++    if (enc_ == nullptr || fw_ == nullptr) {
++        err = "host vision: init did not run";
++        return false;
++    }
++    gw_ = img.gw;
++    gh_ = img.gh;
++    const int64_t P = int64_t(gw_) * int64_t(gh_);
++    if (!build_tables(*fw_, img, tab_, err)) {
++        return false;
++    }
++    key   k{ gw_, gh_, -1, -1 };
++    if (auto * vg = cached(k, err)) {
++        const float * out = nullptr;
++        if (!vit_run(*vg, const_cast<prepared &>(img), tab_, &out, err)) {
++            return false;
++        }
++        res_.assign(out, out + size_t(WD) * size_t(P));
++        return true;
++    }
++    return false;
++}
++
++bool encoder_host::run_blocks(int32_t first, int32_t last, std::string & err) {
++    const int64_t P = int64_t(gw_) * int64_t(gh_);
++    for (int32_t c0 = first; c0 < last; c0 += chunk_) {
++        const int32_t c1 = std::min(last, c0 + chunk_);
++        key           k{ gw_, gh_, c0, c1 };
++        auto *        vg = cached(k, err);
++        if (vg == nullptr) {
++            return false;
++        }
++        const float * out = nullptr;
++        if (!vit_run_range(*vg, res_.data(), tab_, &out, err)) {
++            return false;
++        }
++        std::memcpy(res_.data(), out, size_t(WD) * size_t(P) * F4);
++    }
++    return true;
++}
++
++bool encoder_host::merge(float * out, std::string & err) {
++    const int64_t P = int64_t(gw_) * int64_t(gh_);
++    key           k{ gw_, gh_, -2, -2 };
++    auto *        vg = cached(k, err);
++    if (vg == nullptr) {
++        return false;
++    }
++    const float * rows = nullptr;
++    if (!vit_run_range(*vg, res_.data(), tab_, &rows, err)) {
++        return false;
++    }
++    std::memcpy(out, rows, size_t(P / 4) * size_t(OU) * F4);
++    return true;
++}
++
++}  // namespace fn::vision::host
+diff --git a/fn/vision/host_vision.h b/fn/vision/host_vision.h
+new file mode 100644
+index 0000000..663c058
+--- /dev/null
++++ b/fn/vision/host_vision.h
+@@ -0,0 +1,151 @@
++#pragma once
++
++// M2 spike: the whole 27-block Qwen3-VL projector as ONE upstream-ggml CPU graph, fed by the F32 weights
++// convert_weights already produces. Nothing here knows CUDA, slots, or the two-card split: it takes a
++// prepared image and returns [P/4][2560] F32, the same contract as ref::encoder and encoder::encode.
++//
++// Semantics are FNFL's oracle's, deliberately, in the two places where an upstream port would drift:
++//   - rope: pairs (i, i+36) with theta = pos * pow(10000, -i/18), pairs 0-17 keyed on the grid row and
++//     18-35 on the column (vision_ref.cpp:130-137). mtmd instead calls ggml_rope_multi with
++//     n_dims = d_head/2, whose pair pairing is (i, i+18) - the same frequencies over a different pairing.
++//     So the default path computes cos/sin on the host from the oracle's own formula (the table FNFL's
++//     CUDA kernel builds and asserts at kernels.cu:472) and applies it with mul/sub/add. --ggml-rope
++//     runs upstream's version as a measurement, not as an assumption.
++//   - patch order: columns arrive in merge-group order (grid_of: g = p/4, s = p%4), which is what the
++//     position table and the 2x2 merger concat both depend on.
++
++#include "fn/vision/host_encode.h"   // enc_weights, convert_weights
++#include "fn/vision/image.h"         // prepared
++#include "fn/borrowed/ggml/bridge.h"
++
++#include <cstdint>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace fn::vision::host {
++
++// per-image host tables, in the exact layouts the graph wants (channel fastest per patch; pair fastest
++// per patch for the rope tables). Filled from the oracle's formulas, not from ggml.
++struct vit_tables {
++    std::vector<float> pos;    // [P][1152] -> ggml (1152, P)
++    std::vector<float> cosb;   // [P][36]   -> ggml (36, 1, P)
++    std::vector<float> sinb;   // [P][36]   -> ggml (36, 1, P)
++};
++
++// what one cached graph computes
++enum vit_stage {
++    VIT_EMBED  = 0,   // patch embed + bias + positions                       -> (1152, P)
++    VIT_QKV    = 1,   // ... + block 0's pre-attn LayerNorm and qkv            -> (3456, P)
++    VIT_ATTN   = 2,   // ... + block 0's rope, attention, o-proj, residual     -> (1152, P)
++    VIT_BLOCK1 = 3,   // ... + block 0 complete (adds FFN)                     -> (1152, P)
++    VIT_BLOCKS = 4,   // ... + all 27 blocks, before post_ln                   -> (1152, P)
++    VIT_FULL   = 5,   // ... + post_ln, merge, mm0/gelu/mm2                    -> (2560, P/4)
++    VIT_RANGE  = 6,   // residual in, blocks [first, last) out                 -> (1152, P)
++    VIT_MERGE  = 7    // residual in, post_ln + merge + mm0/gelu/mm2           -> (2560, P/4)
++};
++
++struct vit_graph {
++    fng_g_t g = nullptr;
++    fng_t   in_rows = nullptr;   // (768, P)  the prepared patch rows
++    fng_t   in_pos  = nullptr;   // (1152, P) resized position table
++    fng_t   in_cos  = nullptr;   // (36, 1, P)
++    fng_t   in_sin  = nullptr;   // (36, 1, P)
++    fng_t   in_res  = nullptr;   // (1152, P) VIT_RANGE / VIT_MERGE: the residual a previous chunk ended on
++    int32_t gw = 0, gh = 0;
++    int     stage = VIT_FULL;
++    int     rope_mode = 0;   // 0 = oracle-exact host table; 1 = no rope at all (measures its cost)
++    size_t  nodes = 0, bytes = 0;
++};
++
++// bilinear position resize (aligned corners, clamped) + rope cos/sin, both mirroring the oracle and
++// M1's host port: grid_of(p) decodes merge-group order, then sx = gx*(48-1)/(gw-1) etc.
++bool build_tables(const enc_weights & w, const prepared & img, vit_tables & t, std::string & err);
++
++// Build one graph for this geometry and stage. rope_mode 0 applies rotary from cos/sin computed on the
++// host with the oracle's own formula; rope_mode 1 skips rotary entirely, which measures what rope costs
++// and catches any accidental dependence on it.
++//
++// Upstream's ggml_rope_multi is deliberately NOT an arm here: it takes one position per patch plus
++// mrope sections, our oracle needs two axes (row for pairs 0-17, column for 18-35), and guessing how
++// GGML_ROPE_TYPE_VISION splits them would put an unverified API semantic inside the thing being
++// measured. What ggml's vision rope does is a separate harness question (design doc 9.3).
++vit_graph vit_build(fng_enc_t e, const enc_weights & w, double eps, int32_t gw, int32_t gh,
++                    int stage, int rope_mode, std::string & err);
++void      vit_free(vit_graph & vg);
++
++// Rewire the cached graph's inputs and run it. *out points at the graph's own F32 buffer and stays
++// valid until the graph is freed or run again.
++bool vit_run(vit_graph & vg, prepared & img, const vit_tables & t, const float ** out, std::string & err);
++
++// A graph for one block range, residual in and residual out. This is the shape the engine's step machine
++// needs: it hands out ranges out of a per-step budget, and the cross-chunk state is the residual - the same
++// state the device encoder carries in encoder::residual() and hands to the next card with
++// begin_from_residual. first/last are [first, last) within [0, blocks); first == -2 selects the merger alone
++// (residual in, [P/4][2560] out). The patch embedding is not here: it reads pixels, not a residual, so it
++// stays vit_build's VIT_EMBED stage.
++vit_graph vit_build_range(fng_enc_t e, const enc_weights & w, double eps, int32_t gw, int32_t gh,
++                          int32_t first, int32_t last, std::string & err);
++
++// Like vit_run, but the residual input is a caller buffer rather than the image's patch rows.
++bool vit_run_range(vit_graph & vg, const float * res, const vit_tables & t, const float ** out, std::string & err);
++
++// The projector on the host's CPU, driven exactly the way vision_service drives enc_[2]: embed, then block
++// ranges, then merge. A graph is cached per (geometry, range); the residual between calls lives in res_, so
++// a chunk's cost is one graph run and nothing else. Chunks are cut at chunk_ blocks so a step's budget
++// bounds the time the encoder holds the thread, which is the whole point of slicing in the first place.
++class encoder_host final {
++  public:
++    // cpus (--fnfl-vision-host-cpus N): 0 leaves placement alone. See host_affinity.h for what N does and for
++    // the two reasons it is a measured knob rather than a guarantee.
++    bool init(const enc_weights & w, double eps, int32_t threads, int32_t cpus, std::string & err);
++    void reset();
++
++    // What --fnfl-vision-host-cpus asked for, in one line, for the load banner. Empty when it asked for nothing.
++    const std::string & affinity_note() const { return aff_note_; }
++    // What it actually did, once an encode ran: the mask the encoding thread read back from /proc while confined.
++    // Empty until the first encode that applied one.
++    const std::string & affinity_observed() const { return aff_seen_; }
++    void                observe_affinity(const std::string & seen) {
++        if (aff_seen_.empty() && !seen.empty()) {
++            aff_seen_ = seen;
++        }
++    }
++    int32_t                cpus_requested() const { return cpus_; }
++    const std::vector<int> & cpu_places() const { return cpu_places_; }
++
++    bool embed(const prepared & img, std::string & err);              // patch rows -> residual_
++    bool run_blocks(int32_t first, int32_t last, std::string & err);  // residual -> residual, in chunks
++    bool merge(float * out, std::string & err);                       // residual -> [P/4][2560]
++
++    int32_t image_token_rows() const { return gw_ * gh_ / 4; }        // rows merge produced, if any
++    int32_t threads() const { return threads_; }
++    size_t  graph_bytes() const { return graph_bytes_; }              // what cached graphs reserve
++    int32_t graphs() const { return int32_t(cache_.size()); }
++
++  private:
++    struct key {
++        int32_t gw = 0, gh = 0, first = 0, last = 0;
++        bool operator==(const key & o) const {
++            return gw == o.gw && gh == o.gh && first == o.first && last == o.last;
++        }
++    };
++    vit_graph * cached(const key & k, std::string & err);   // builds on a miss, evicting the oldest past the cap
++
++    fng_enc_t             enc_ = nullptr;
++    const enc_weights * fw_ = nullptr;
++    double                eps_ = 1e-6;
++    int32_t               threads_ = 8;
++    std::string           aff_note_;      // what --fnfl-vision-host-cpus asked for, for the banner
++    std::string           aff_seen_;      // the encoding thread's mask, read back while confined
++    int32_t               cpus_ = 0;      // --fnfl-vision-host-cpus N, kept for the scope that applies it
++    std::vector<int>      cpu_places_;    // the CPU numbers behind that note
++    int32_t               gw_ = 0, gh_ = 0;
++    int32_t               chunk_ = 9;     // blocks per graph: three of them cover the encoder
++    size_t                graph_bytes_ = 0;
++    std::vector<float>    res_;           // (1152, P): the carried residual
++    vit_tables            tab_;
++    std::vector<std::pair<key, vit_graph>> cache_;
++};
++
++}  // namespace fn::vision::host
+diff --git a/fn/vision/host_weights.cpp b/fn/vision/host_weights.cpp
+new file mode 100644
+index 0000000..fd1f349
+--- /dev/null
++++ b/fn/vision/host_weights.cpp
+@@ -0,0 +1,194 @@
++// VISH: put the projector's weights into the width the host encoder's graphs multiply. No BLAS and no ggml
++// here: the f32 path is the same widening M1's port did, so a parity failure says something about the graphs
++// rather than about this file.
++//
++// Cost, measured for f32: 1,707 MiB of pinned host memory, about 0.9 s to widen once at load. f16 keeps the six
++// big operands (qkv, o, up, down, mm0, mm2) at the half-width the file already stores them in -- converted from
++// BF16 to F16, which is exact for values in F16's normal range and F16 carries more mantissa than BF16 does --
++// for about 853 MiB. ggml dots F16 against the F32 activations itself (ggml_vec_dot_f16_f32 and its type-traits
++// entry), so the graphs differ only in the type they are told. Bias, LayerNorm gain, the patch kernel and the
++// position table stay F32 either way: they are small and they are read directly.
++//
++// The BF16 -> F16 conversion is hand-rolled (round-to-nearest-even, subnormals and overflow included) so the
++// fork does not depend on an x86 intrinsic on boxes that may not have one. It is measured, not assumed: every
++// element of the six converted operands is round-tripped, and the load reports the worst single movement, how
++// many weights moved at all, how many sit below F16's smallest normal, and the error's share of the weight set's
++// energy. Only that last one can fail the load -- a per-element bar would reject f16 for the subnormal tail,
++// which is a handful of weights whose absolute contribution is negligible next to the GEMMs they sit in.
++// ggml dots the F16 weights against the F32 activations itself, so the graphs only differ in the type they
++// are told; whether the half-width operands are good enough is settled by encoder parity, not by this file.
++#include "fn/vision/host_encode.h"
++
++#include "fn/vision/profile.h"
++#include "fn/vision/weights.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++namespace fn {
++namespace vision {
++namespace host {
++namespace {
++
++// Round-to-nearest-even F32 -> F16, no intrinsics: steamer has F16C and a community box may not.
++uint16_t f32_to_f16(float f) {
++    uint32_t u;
++    std::memcpy(&u, &f, sizeof(u));
++    const uint32_t sign = (u >> 16) & 0x8000u;
++    const uint32_t mag  = u & 0x7fffffffu;
++    const int32_t  e    = int32_t((mag >> 23) & 0xffu) - 127 + 15;  // F32 bias 127 -> F16 bias 15
++    uint32_t       m    = mag & 0x7fffffu;                          // 23 mantissa bits
++
++    if (e >= 31) {                                                  // overflow, or already inf/NaN
++        return uint16_t(sign | 0x7c00u | (m == 0 ? 0u : 0x200u));
++    }
++    if (e <= 0) {                                                   // F16 subnormal
++        if (e < -10) {
++            return uint16_t(sign);                                  // underflow to a signed zero
++        }
++        m |= 0x800000u;                                             // the implicit leading one
++        const uint32_t shift = uint32_t(14 - e);
++        uint32_t       half  = m >> shift;
++        const uint32_t rem   = m & ((1u << shift) - 1u);
++        const uint32_t halfway = 1u << (shift - 1u);
++        if (rem > halfway || (rem == halfway && (half & 1u))) {
++            ++half;
++        }
++        return uint16_t(sign | half);
++    }
++    uint32_t half = (uint32_t(e) << 10) | (m >> 13);
++    const uint32_t rem     = m & 0x1fffu;                           // the 13 bits we drop
++    if (rem > 0x1000u || (rem == 0x1000u && (half & 1u))) {
++        ++half;                                                     // ties to even
++    }
++    return uint16_t(sign | half);
++}
++
++// Back the other way, for the self-check below.
++float f16_to_f32(uint16_t h) {
++    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
++    const uint32_t e    = (h >> 10) & 0x1fu;
++    const uint32_t m    = h & 0x3ffu;
++    uint32_t       u;
++    if (e == 0) {
++        if (m == 0) {
++            u = sign;
++        } else {                                                    // subnormal: normalise it
++            int32_t sh = 10;
++            uint32_t mm = m;
++            while ((mm & 0x400u) == 0) {
++                mm <<= 1;
++                --sh;
++            }
++            u = sign | (uint32_t(127 - 15 - sh) << 23) | ((mm & 0x3ffu) << 13);
++        }
++    } else if (e == 0x1f) {
++        u = sign | 0x7f800000u | (m << 13);
++    } else {
++        u = sign | ((e + 127 - 15) << 23) | (m << 13);
++    }
++    float f;
++    std::memcpy(&f, &u, sizeof(f));
++    return f;
++}
++
++}  // namespace
++
++bool convert_weights(const host_weights & w, enc_weights & f, std::string & err, bool f16) {
++    f.blk.clear();
++    f.blk.reserve(w.blk.size());
++    f.f16 = f16;
++
++    // What the width change costs, measured over every element we touch: worst single movement, how many moved
++    // at all, how many are in F16's subnormal range, and the error's share of the weight set's energy.
++    struct {
++        double worst = 0.0, es2 = 0.0, ws2 = 0.0;
++        size_t over = 0, tiny = 0, n = 0;
++    } conv;
++
++    auto widen = [&](const std::vector<uint16_t> & h, std::vector<uint8_t> & out) {
++        if (!f16) {
++            out.resize(h.size() * 4);
++            float * d = reinterpret_cast<float *>(out.data());
++            for (size_t i = 0; i < h.size(); ++i) {
++                d[i] = bf16_f32(h[i]);
++            }
++            return;
++        }
++        out.resize(h.size() * 2);
++        uint16_t * d = reinterpret_cast<uint16_t *>(out.data());
++        for (size_t i = 0; i < h.size(); ++i) {
++            const float    src = bf16_f32(h[i]);
++            d[i]                 = f32_to_f16(src);
++            const float    got   = f16_to_f32(d[i]);
++            const double   dlt   = double(got) - double(src);
++            conv.es2 += dlt * dlt;
++            conv.ws2 += double(src) * double(src);
++            const double scale = std::fabs(src) < 1e-30 ? 1e-30 : std::fabs(src);
++            const double rel   = std::fabs(dlt) / scale;
++            if (rel > conv.worst) {
++                conv.worst = rel;
++            }
++            if (rel > 1e-3) {
++                ++conv.over;
++            }
++            if (std::fabs(src) < 6.1e-5) {  // F16's smallest normal: below it the spacing is fixed, not relative
++                ++conv.tiny;
++            }
++        }
++        conv.n += h.size();
++    };
++
++    for (const block_host & b : w.blk) {
++        enc_block d;
++        d.ln1_w  = b.ln1_w;
++        d.ln1_b  = b.ln1_b;
++        d.qkv_b  = b.qkv_b;
++        d.o_b    = b.o_b;
++        d.ln2_w  = b.ln2_w;
++        d.ln2_b  = b.ln2_b;
++        d.up_b   = b.up_b;
++        d.down_b = b.down_b;
++        widen(b.qkv, d.qkv);
++        widen(b.o, d.o);
++        widen(b.up, d.up);
++        widen(b.down, d.down);
++        f.blk.push_back(std::move(d));
++    }
++    f.patch   = w.patch;   // already F32 [1152][768]
++    f.patch_b = w.patch_b;
++    f.pos     = w.pos;
++    f.post_w  = w.post_w;
++    f.post_b  = w.post_b;
++    f.mm0_b   = w.mm0_b;
++    f.mm2_b   = w.mm2_b;
++    widen(w.mm0, f.mm0);
++    widen(w.mm2, f.mm2);
++
++    const size_t mult = f16 ? 2u : 4u;  // bytes per element of the half- or full-width operands
++    if (f.blk.size() != size_t(vision_profiles[w.profile].n_block) ||
++        f.mm0.size() != size_t(merged) * merged * mult || f.mm2.size() != size_t(out_width) * merged * mult) {
++        err = "host weights: block or merger size does not match the profile";
++        return false;
++    }
++    f.conv_worst  = conv.worst;
++    f.conv_over   = conv.over;
++    f.conv_tiny   = conv.tiny;
++    f.conv_n      = conv.n;
++    f.conv_rel_l2 = conv.ws2 > 0.0 ? std::sqrt(conv.es2 / conv.ws2) : 0.0;
++    // The aggregate is the gate, and it catches a converter that is wrong outright (a bit-slip lands orders of
++    // magnitude above this bar) without rejecting f16 for the subnormal tail every F16 weight set has.
++    if (f16 && !(f.conv_rel_l2 <= 2e-3)) {
++        err = "host weights: the BF16 -> F16 conversion moves the weight set by more than 2e-3 relative L2";
++        return false;
++    }
++    return true;
++}
++
++}  // namespace host
++}  // namespace fn::vision
++}  // namespace fn
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index f48f671..36986bb 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -561,6 +561,11 @@ private:
+         lp.config.expert_cpu      = params_base.fnfl.expert_cpu;
+         lp.config.cached_tp       = params_base.fnfl.cached_tp;
+         lp.config.kv_host         = params_base.fnfl.kv_host;
++        lp.config.vision_host         = params_base.fnfl.vision_host;              // VISH: host CPU projector
++        lp.config.vision_host_threads = params_base.fnfl.vision_host_threads;      // VISH: its worker threads
++        lp.config.vision_host_slice   = params_base.fnfl.vision_host_slice;        // VISH: blocks per read step
++        lp.config.vision_host_cpus    = params_base.fnfl.vision_host_cpus;         // VISH: cores to confine them to
++        lp.config.vision_host_f16     = params_base.fnfl.vision_host_f16;          // VISH: half-width weights
+         lp.config.device_cap_mib  = params_base.fnfl.device_cap_mib;
+         lp.config.expert_profile      = params_base.fnfl.expert_profile;
+         lp.config.expert_profile_save = params_base.fnfl.expert_profile_save;
