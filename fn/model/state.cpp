@@ -133,7 +133,13 @@ int64_t bytes_per_cell(int32_t card, bool kv_q8, const window & w) {
     return kv + draft_kv + index + draft_index;
 }
 
-bool host_class(const std::string & name, bool /* single */, bool kv_host) {
+// VISH (--fnfl-vision-host): the projector's encoder runs on the host's CPU through fn/borrowed/ggml/bridge.h, so the
+// two vision classes that normally live on the cards - its weights and its work buffers - join them in
+// pinned host memory. That is the switch's whole prize: about 0.69 GiB a card back to the KV pool.
+bool host_class(const std::string & name, bool /* single */, bool kv_host, bool vision_host) {
+    if (vision_host && (name == "vision weights (VIS1)" || name == "vision work (VIS1)")) {
+        return true;
+    }
     return name == "vision staging (VIS1)" || name == "prefill checkpoints (PF1)" ||
            (kv_host && (name == "target KV (K0)" || name == "draft KV (F16)" || name == "target index keys (ME6)" ||
                         name == "draft index keys (ME6)"));

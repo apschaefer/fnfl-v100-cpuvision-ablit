@@ -77,7 +77,7 @@ bool reserve_class(model::model & m, const model::buffer_class & plan, int64_t &
     rc->plan = plan;
     // ME1: on one device the prefill checkpoints are held in pinned host memory (completed copies, PF1's restore by
     // cudaMemcpyDefault); with the host-backed KV tier the target and draft KV too (mapped)
-    const bool host = model::host_class(plan.name, m.single, m.kv_host);
+    const bool host = model::host_class(plan.name, m.single, m.kv_host, m.vision_host);
     const bool mapped = plan.name != "prefill checkpoints (PF1)" && plan.name != "vision staging (VIS1)";
     for (int32_t c = 0; c < 2; ++c) {
         const int64_t bytes = plan.allocation(c);
@@ -135,7 +135,9 @@ bool reserve_vision(model::model &               m,
                     bool                         borrow,
                     int64_t &                    host_bytes,
                     std::string &                err) {
-    const model::reserved_class * arena = borrow ? m.state_class("other-reader arena (MU1)") : nullptr;
+    // VISH: with the projector on the host its classes are host-placed, so there is no device work buffer to
+    // borrow from the lane's arena.
+    const model::reserved_class * arena = borrow && !m.vision_host ? m.state_class("other-reader arena (MU1)") : nullptr;
     for (const model::buffer_class & plan : model::vision_classes(vp)) {
         std::unique_ptr<model::reserved_class> rc;
         if (arena != nullptr && plan.name == "vision work (VIS1)" && plan.allocation(0) <= arena->plan.allocation(0) &&
@@ -189,7 +191,7 @@ bool reserve_state(model::model & m, const model::state_params & sp_in, int32_t 
         // every slot's whole history in pinned host memory: refused with the arithmetic when the host cannot hold it
         int64_t slot_host = 0, engine_host = 0;
         for (const model::buffer_class & plan : plans) {
-            if (!model::host_class(plan.name, m.single, m.kv_host)) {
+            if (!model::host_class(plan.name, m.single, m.kv_host, m.vision_host)) {
                 continue;
             }
             (model::slot_class(plan.name) ? slot_host : engine_host) += plan.allocation(0) + plan.allocation(1);

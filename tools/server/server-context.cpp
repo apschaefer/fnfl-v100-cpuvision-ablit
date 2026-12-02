@@ -561,6 +561,11 @@ private:
         lp.config.expert_cpu      = params_base.fnfl.expert_cpu;
         lp.config.cached_tp       = params_base.fnfl.cached_tp;
         lp.config.kv_host         = params_base.fnfl.kv_host;
+        lp.config.vision_host         = params_base.fnfl.vision_host;              // VISH: host CPU projector
+        lp.config.vision_host_threads = params_base.fnfl.vision_host_threads;      // VISH: its worker threads
+        lp.config.vision_host_slice   = params_base.fnfl.vision_host_slice;        // VISH: blocks per read step
+        lp.config.vision_host_cpus    = params_base.fnfl.vision_host_cpus;         // VISH: cores to confine them to
+        lp.config.vision_host_f16     = params_base.fnfl.vision_host_f16;          // VISH: half-width weights
         lp.config.device_cap_mib  = params_base.fnfl.device_cap_mib;
         lp.config.expert_profile      = params_base.fnfl.expert_profile;
         lp.config.expert_profile_save = params_base.fnfl.expert_profile_save;

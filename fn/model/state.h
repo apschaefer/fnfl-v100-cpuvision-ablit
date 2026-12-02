@@ -129,7 +129,7 @@ std::vector<buffer_class> state_classes(const state_params & p);
 // one book a slot), and with the host-backed KV tier (kv_host) the target and draft KV (mapped: the tier's gathers and the draft's prompt K/V writes
 // reach it from the device); ME6: and the target and draft index keys (mapped, the tier's key history); VIS1: the
 // vision staging (not mapped)
-bool host_class(const std::string & name, bool single, bool kv_host);
+bool host_class(const std::string & name, bool single, bool kv_host, bool vision_host = false);
 
 // the prefill chunk buffers of one chunk size (the prefill design's memory formulas; EP1's workspace)
 buffer_class chunk_class(int32_t chunk_rows);

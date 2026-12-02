@@ -123,7 +123,7 @@ bool reserve(model::model & m, const model::buffer_class & plan, account_row & r
         row.allocation[c] = plan.allocation(c);
         std::string err;
         // BG3: a host class (the checkpoint books) in pinned host memory, as the run load places it
-        const bool host = model::host_class(plan.name, m.single, m.kv_host);
+        const bool host = model::host_class(plan.name, m.single, m.kv_host, m.vision_host);
         if (!(host ? out->buf[c].allocate_host(m.device[c], (size_t)row.allocation[c], err, false)
                    : out->buf[c].allocate(m.device[c], (size_t)row.allocation[c], err))) {
             fprintf(stderr, "load-check: %s: %s\n", plan.name.c_str(), err.c_str());

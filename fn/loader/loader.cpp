@@ -711,6 +711,11 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     m.single = p.device[0] == p.device[1];
     m.expert_cache = p.expert_cache;
     m.kv_host = p.kv_host;
+    m.vision_host = p.vision_host;                               // VISH: the host CPU projector encoder
+    m.vision_host_threads = p.vision_host_threads;
+    m.vision_host_slice   = p.vision_host_slice;   // VISH
+    m.vision_host_cpus    = p.vision_host_cpus;    // VISH
+    m.vision_host_f16     = p.vision_host_f16;     // VISH
     m.kv_window = p.kv_window;
     m.win          = p.win;
     if (!m.win.valid() || (!m.win.whole() && ((m.single && !p.weights_only) || m.expert_cache || m.kv_host))) {

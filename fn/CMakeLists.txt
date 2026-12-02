@@ -751,9 +751,38 @@ add_library(fnfl-vision-cpu STATIC
     vision/sizes.cpp
     vision/sizes.h
     vision/weights.cpp
-    vision/weights.h)
+    vision/weights.h
+    # VISH: the projector on the host's CPU. bridge.cpp is the only file in the fork that knows the imported ggml
+    # exists - it lives under fn/borrowed/, which is where check-includes.py lets a ggml header be - and it names
+    # nothing but fng_* entry points. host_vision.cpp builds the graphs; host_weights.cpp widens (or narrows) the
+    # BF16 weights to the width the graphs multiply; host_affinity.cpp is --fnfl-vision-host-cpus.
+    borrowed/ggml/bridge.cpp
+    borrowed/ggml/bridge.h
+    borrowed/ggml/fng_prefix.h
+    vision/host_affinity.cpp
+    vision/host_affinity.h
+    vision/host_vision.cpp
+    vision/host_vision.h
+    vision/host_encode.h
+    vision/host_weights.cpp)
 fnfl_target_flags(fnfl-vision-cpu)
 target_include_directories(fnfl-vision-cpu SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/vendor)
+# VISH: the imported ggml - upstream at 0f72a86 (ggml 1.1.1), CPU-only, static, then renamed with
+# `objcopy --prefix-symbols=fng_`. Prefixing is not hygiene, it is the collision: the vendored ggml the rest of
+# the fork statically links exports 451 ggml_*/gguf_* names, 341 of them shared with this version, including
+# ggml_init and ggml_new_tensor_2d, and ggml_tensor's layout differs between 0.24.0 and 1.1.1, so a mis-bound
+# call is memory corruption rather than a link error. The build stage fails if any unprefixed definition
+# survives; libllama never imports these names dynamically, so the two versions coexist in one binary.
+# gomp: ggml-cpu's static archive is built with OpenMP and the runtime image carries libgomp1.
+set(FNFL_GGML_DIR "/work/fnflggml" CACHE PATH "imported ggml: include/ plus lib/libggml*.a (VISH, --fnfl-vision-host)")
+foreach(_fnfl_ggml libggml.a libggml-cpu.a libggml-base.a)
+    if (NOT EXISTS "${FNFL_GGML_DIR}/lib/${_fnfl_ggml}")
+        message(FATAL_ERROR "FNFL: FNFL_GGML_DIR=${FNFL_GGML_DIR} has no lib/${_fnfl_ggml}: build the pinned ggml and prefix it (the Dockerfile's ggml stage)")
+    endif()
+endforeach()
+target_include_directories(fnfl-vision-cpu SYSTEM PRIVATE ${FNFL_GGML_DIR}/include)
+target_link_libraries(fnfl-vision-cpu PUBLIC ${FNFL_GGML_DIR}/lib/libggml.a ${FNFL_GGML_DIR}/lib/libggml-cpu.a
+                                             ${FNFL_GGML_DIR}/lib/libggml-base.a gomp)
 target_link_libraries(fnfl-vision-cpu PUBLIC fnfl-borrowed)
 add_dependencies(fnfl-vision-cpu fnfl-check-includes)
 
@@ -784,6 +813,20 @@ add_executable(fnfl-vision-test
 fnfl_target_flags(fnfl-vision-test)
 target_link_libraries(fnfl-vision-test PRIVATE fnfl-vision Threads::Threads)
 add_dependencies(fnfl-vision-test fnfl-check-includes)
+
+# VISH: fnfl-host-vision-test is the host projector's own gate. It compares the imported ggml's graphs with
+# fn/vision/vision_ref.cpp's FP64 oracle stage by stage, and compares the block-range chain that
+# vision_service::advance_host really runs (patch embed, three ranges through the residual, merger) with the
+# whole-encoder graph whose oracle parity is proven. Host-only, no CUDA. It needs the projector file, which is
+# not in the image, so the build stage only compiles it and it is run inside the container with /models
+# mounted after a restart - the fnfl-splice-test precedent.
+add_executable(fnfl-host-vision-test
+    tools/fnfl_host_vision.cpp
+    vision/vision_ref.cpp
+    vision/vision_ref.h)
+fnfl_target_flags(fnfl-host-vision-test)
+target_link_libraries(fnfl-host-vision-test PRIVATE fnfl-vision-cpu Threads::Threads)
+add_dependencies(fnfl-host-vision-test fnfl-check-includes)
 
 add_executable(fnfl-vision-host
     borrowed/image_decode.cpp

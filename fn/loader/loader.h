@@ -52,6 +52,13 @@ struct load_params {
     // in mapped pinned host memory and the tier's device class (state_params::kv_window); ME3 (--kv-window): its window
     bool kv_host = false;
     int32_t kv_window = 32768;
+    // VISH (--fnfl-vision-host, --fnfl-vision-host-threads N): the projector's encoder on the host's CPU via
+    // fn/borrowed/ggml/bridge.h; its weight and work classes move to pinned host memory (model::host_class)
+    bool vision_host = false;
+    int32_t vision_host_threads = 8;
+    int32_t vision_host_slice = 1;   // VISH
+    int32_t vision_host_cpus = 0;    // VISH
+    bool    vision_host_f16 = false; // VISH
     // MU1 (--parallel 2..4, resident TP): the slots; above one, each slot's own classes (fn/model/state.h slot_class)
     // and the shared KV pool (fn/model/kv_pool.h) at n_cells a slot, and the other-reader lane's classes. MXMU1: or 2
     // on one card with the expert cache and the host-backed tier: each slot's classes of its own, no pool or lane

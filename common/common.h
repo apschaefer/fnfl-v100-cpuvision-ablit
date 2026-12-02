@@ -461,6 +461,16 @@ struct common_params_fnfl {
     int32_t              expert_cpu      = -1;   // ME1: the CPU expert workers (-1: physical cores less one)
     bool                 cached_tp       = false; // ME1: the two cards with the routed experts from the cache
     bool                 kv_host         = false; // ME1: the host-backed KV tier (with single_card)
+    // VISH: the projector's encoder on the host's CPU rather than the cards (--fnfl-vision-host), and the worker
+    // threads a host encode uses (--fnfl-vision-host-threads N). Placement is decided during the load, so this
+    // travels the same three-leg road as kv_host: here, into lp.config in server-context.cpp, and from
+    // fnfl_config through load_params to model::host_class. A field missing from any leg is a flag that parses
+    // and then does nothing.
+    bool                 vision_host = false;
+    int32_t              vision_host_threads = 8;
+    int32_t              vision_host_slice = 1;   // encoder blocks one host read step may finish
+    int32_t              vision_host_cpus  = 0;   // cores to confine host encode to (0: wherever they land)
+    bool                 vision_host_f16   = false;  // encode from the half-width weights: half the pinned set
     int32_t              device_cap_mib  = -1;    // ME1: a ceiling on the device's whole use (-1: none)
     std::string          expert_profile;          // ME2: the expert cache's boot ranking (a STRP file)
     std::string          expert_profile_save;     // ME2: where the cache saves its learned ranking

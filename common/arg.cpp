@@ -4352,6 +4352,67 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.fnfl.expert_reserve_mib = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    // FNFL (VISH): the projector's encoder on the host's CPU instead of the cards
+    add_opt(common_arg(
+        {"--fnfl-vision-host"},
+        "FNFL: encode images with the host's CPU (imported ggml graphs, fn/borrowed/ggml/bridge.h) instead of the cards: "
+        "the projector's weight and work classes move to pinned host memory, about 0.69 GiB a card (about 4 KV "
+        "pages) back to the pool. Costs about 2 s for a 640x480 image and 26 s for a 1080p one on 8 cores "
+        "(default: off)",
+        [](common_params & params) { params.fnfl.vision_host = true; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-vision-host-threads"}, "N",
+        "FNFL: worker threads a host image encode uses (--fnfl-vision-host; default: 8; 16 logical threads "
+        "measured 7% better than 8 physical ones on an 8-core box)",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 64) {
+                throw std::invalid_argument("--fnfl-vision-host-threads is 1..64");
+            }
+            params.fnfl.vision_host_threads = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-vision-host-slice"}, "N",
+        "FNFL: encoder blocks a host image encode finishes per read step (--fnfl-vision-host; default: 1 = one "
+        "step per block, so the other slots advance between them; N at or above the block count does the whole "
+        "every other slot waits through it -- about 1 s a block at 1080p)\n"
+        "[27 blocks on the current projector profile]",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 64) {
+                throw std::invalid_argument("--fnfl-vision-host-slice is 1..64");
+            }
+            params.fnfl.vision_host_slice = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-vision-host-cpus"}, "N",
+        "FNFL: confine the host image encoder to N cores (--fnfl-vision-host; default: 0 = unset, the encoding "
+        "thread goes wherever the OS puts it). Chosen distinct-physical-first from /sys/devices/system/cpu "
+        "topology and intersected with this process's own cpu mask, applied with sched_setaffinity on the thread "
+        "running the encode and restored when it returns: the OpenMP team inherits that mask, and the engine's "
+        "queue worker must not stay pinned between images. The engine logs the mask it observed while confined, "
+        "because the OpenMP runtime reads OMP_PLACES at library init and will not honour one set later",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 64) {
+                throw std::invalid_argument("--fnfl-vision-host-cpus is 0..64");
+            }
+            params.fnfl.vision_host_cpus = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-vision-host-weights"}, "f32|f16",
+        "FNFL: the width of the weights a host image encode multiplies (--fnfl-vision-host; default: f32). f16 "
+        "keeps the projector's big arrays half-width and dots them against the same F32 activations, halving the "
+        "pinned encoder set -- about 1,707 MiB to about 853 MiB on this model",
+        [](common_params & params, const std::string & value) {
+            if (value == "f16") {
+                params.fnfl.vision_host_f16 = true;
+            } else if (value != "f32") {
+                throw std::invalid_argument("--fnfl-vision-host-weights is f32 or f16");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     // FNFL (SP2): the proposal count and the draft attention switch
     add_opt(common_arg(
         {"--fnfl-spec-d"}, "N",

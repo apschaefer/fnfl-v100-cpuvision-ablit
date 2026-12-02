@@ -137,6 +137,13 @@ class model {
     // memory; ME3 (--kv-window): its window in cells (kv_tier::window_cells by default)
     bool kv_host = false;
     int32_t kv_window = 32768;
+    // VISH (--fnfl-vision-host): the projector's encoder runs on the host's CPU (fn/vision/host_vision.h), so
+    // its weight and work classes are host-placed; threads is the encoder's worker count
+    bool vision_host = false;
+    int32_t vision_host_threads = 8;
+    int32_t vision_host_slice = 1;   // VISH: encoder blocks one host read step finishes
+    int32_t vision_host_cpus = 0;    // VISH: cores the host encoder threads are confined to (0: unset)
+    bool    vision_host_f16 = false; // VISH: the graphs multiply half-width weights
     // KV8 (--fnfl-kv-format q8): the target KV classes hold the 8-bit format (state_params::kv_q8), set by
     // reserve_state
     bool kv_q8 = false;

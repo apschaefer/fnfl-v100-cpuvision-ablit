@@ -50,6 +50,11 @@ struct fnfl_config {
     int32_t expert_cpu = -1;      // ME1 (--fnfl-expert-cpu): the CPU expert workers; -1: physical cores less one
     bool cached_tp = false;       // ME1 (--fnfl-cached-tp): the two cards with the routed experts from the cache
     bool kv_host = false;         // ME1 (--fnfl-kv-host, one device): the host-backed KV tier (fn/model/kv_tier.h)
+    bool vision_host = false;     // VISH (--fnfl-vision-host): the projector's encoder on the host's CPU
+    int32_t vision_host_threads = 8; // VISH (--fnfl-vision-host-threads N): worker threads a host encode uses
+    int32_t vision_host_slice = 1;   // VISH (--fnfl-vision-host-slice N): encoder blocks a host read step finishes
+    int32_t vision_host_cpus = 0;    // VISH (--fnfl-vision-host-cpus N): cores to confine those threads to; 0 off
+    bool    vision_host_f16 = false; // VISH (--fnfl-vision-host-weights f16): half-width weights, half the pinned MB
     int32_t device_cap_mib = -1;  // ME1 (--fnfl-device-cap-mib): a ceiling on the device's whole use; -1 none
     // ME2 (--fnfl-expert-profile PATH, --fnfl-expert-profile-save PATH, --fnfl-expert-swap-overlap 0|1; expire at
     // ME2's disposition): the cache's boot ranking (a STRP file; empty: expert order), where it saves the learned

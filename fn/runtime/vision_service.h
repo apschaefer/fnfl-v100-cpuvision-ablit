@@ -37,6 +37,8 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include "fn/vision/host_vision.h"
+
 #include <string>
 #include <vector>
 
@@ -122,6 +124,9 @@ class vision_service final : public pf_images {
     // the queue front's next encoder blocks, at most `budget` (next_ onward): the patch embedding before block 0, the
     // residual's copy to card 1 before block vision_split, the merger into the lane's encoder rows after the last
     bool advance(int32_t budget, std::string & err);
+    // VISH (--fnfl-vision-host): the same slice machine with no card in it. The queue, the runs and the lane's
+    // device rows are unchanged; only the encoder and the merged rows' route to the lane differ.
+    bool advance_host(int32_t budget, std::string & err);
     bool synthetic(const image_span & s, int32_t lane, std::string & err);  // the tests' rows into the lane's
     bool copy_run(int32_t lane, const image_run & u, int64_t done, std::string & err);
     bool supplied(void * const streams[2], std::string & err);  // the target streams wait for the supply copies
@@ -158,6 +163,16 @@ class vision_service final : public pf_images {
     void *                                       ev_up_[2][2][2] = {};  // lane, card, slot
     std::vector<model::prompt_chunk::supply_run> runs_[2];
     const float *      tok_full_[2] = { nullptr, nullptr };             // card: the image token's row (token_row)
+    // VISH (--fnfl-vision-host): the projector on the host's CPU. host_ picks the branch in advance() and
+    // token_row(); hw_enc_ is the weight set the graphs multiply (1.7 GiB of pinned host as f32, 0.85 GiB as
+    // projector's own classes); host_rows_ holds the merger's output before it goes to the lane's device rows;
+    // tok_dev_ is the device scratch token_row() writes, because with the flag the weights class it would
+    // otherwise use is pinned host memory and its work is cudaMemset and device kernels.
+    bool                           host_ = false;
+    vision::host::encoder_host     host_v_;
+    vision::host::enc_weights hw_enc_;
+    std::vector<float>             host_rows_;
+    uint8_t *                      tok_dev_[2] = { nullptr, nullptr };
     std::deque<queued> queue_;
     int32_t            next_    = 0;  // the queue front's next encoder block (0: not begun)
     int64_t            encodes_ = 0;

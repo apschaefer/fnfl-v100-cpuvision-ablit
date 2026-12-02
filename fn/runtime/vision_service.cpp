@@ -1,4 +1,5 @@
 #include "fn/runtime/vision_service.h"
+#include "fn/vision/host_affinity.h"  // VISH: --fnfl-vision-host-cpus applies here, per slice
 
 #include "fn/kernels/embed/embed.h"
 #include "fn/model/pass.h"
@@ -53,6 +54,19 @@ void vision_service::release() {
     for (int32_t c = 0; c < 2; ++c) {
         enc_[c].release();  // synchronizes its stream
         w_[c].release();
+    }
+    // VISH: the host encoder's graphs and the F32 weights they wrap, plus the merger's staging. reset() is
+    // cheap and empty when the flag was off, so this is the same path either way.
+    host_v_.reset();
+    hw_enc_ = vision::host::enc_weights();
+    host_rows_.clear();
+    host_   = false;
+    for (int32_t c = 0; c < 2; ++c) {
+        if (tok_dev_[c] != nullptr) {
+            cudaSetDevice(m_->device[c]);
+            cudaFree(tok_dev_[c]);
+            tok_dev_[c] = nullptr;
+        }
     }
     if (own_s1_ != nullptr) {
         cudaSetDevice(m_->device[1]);
@@ -114,6 +128,52 @@ bool vision_service::init(model::model & m, const std::string & path, std::strin
     if (!range_check(hw, rr) || !rr.ok) {
         return fail(err, path + ": the FP16 range proof failed (an operand bound reaches 65,504)");
     }
+    // VISH (--fnfl-vision-host): the encoder is the host's CPU, so the two classes that normally live on the
+    // cards are pinned host memory (model::host_class), nothing here uploads a weight, and the lane's device
+    // rows are filled by the merger's copy in advance_host. The classes are still reserved and still accounted
+    // for by state.h's plan; only their placement differs, which is why the checks above are unchanged.
+    if (m.vision_host) {
+        const double eps = vision_profiles[hw.profile].eps;
+        if (!host::convert_weights(hw, hw_enc_, err, m.vision_host_f16)) {
+            release();
+            return fail(err, path + ": " + err);
+        }
+        hw = host_weights();  // the F32 copy is the encoder's now
+        host_ = true;
+        if (!host_v_.init(hw_enc_, eps, m.vision_host_threads, m.vision_host_cpus, err)) {
+            release();
+            return fail(err, path + ": " + err);
+        }
+        mode_ = mode::encoder;
+        m_    = &m;
+        if (!own_stream(err) || !attach(m, err)) {
+            return false;
+        }
+        std::fprintf(stderr,
+                     "FNFL vision: %s: host encoder (%s, %d worker threads): weights %.1f + %.1f MiB and scratch "
+                     "%.1f MiB in pinned host memory rather than on the cards, %d read lane%s (%d and %d rows)\n",
+                     path.c_str(), fng_version(), m.vision_host_threads, double(want_w[0]) / 1048576.0,
+                     double(want_w[1]) / 1048576.0, double(want_s) / 1048576.0, lanes_, lanes_ > 1 ? "s" : "",
+                     lane_rows_[0], lane_rows_[1]);
+        // The three tuning knobs, on their own line so a reader can tell what this box was asked to do -- and, on
+        // the f16 path, what the narrower operands actually cost. Those numbers are measured over every weight of
+        // the six converted operands at load, not sampled, so the banner is evidence rather than a claim.
+        char cost[256];
+        if (hw_enc_.f16) {
+            std::snprintf(cost, sizeof(cost),
+                          "f16 (moves %.1e of the converted weights' own energy, worst single weight %.1e, %zu of "
+                          "%zu over 1e-3, %zu below F16 smallest normal)",
+                          hw_enc_.conv_rel_l2, hw_enc_.conv_worst, hw_enc_.conv_over, hw_enc_.conv_n,
+                          hw_enc_.conv_tiny);
+        } else {
+            std::snprintf(cost, sizeof(cost), "f32 (BF16 widened, exact)");
+        }
+        std::fprintf(stderr, "FNFL vision: host encoder multiplies %s, %d block%s per read step, cores: %s\n",
+                     cost, m.vision_host_slice, m.vision_host_slice == 1 ? "" : "s",
+                     host_v_.affinity_note().empty() ? "wherever the OS puts them (--fnfl-vision-host-cpus N)"
+                                                     : host_v_.affinity_note().c_str());
+        return true;
+    }
     m_ = &m;
     for (int32_t c = 0; c < 2; ++c) {
         const int32_t b0 = c == 0 ? 0 : vision_split, b1 = c == 0 ? vision_split : blocks;
@@ -169,7 +229,10 @@ bool vision_service::token_row(target & t, bool drafts, std::string & err) {
         wc->plan.parts[1].bytes[1] != model::vision_token_row_bytes) {
         return fail(err, "the image-token row differs from state.h's layout");
     }
-    uint8_t * const      p[2] = { wc->part_ptr(1, 0), wc->part_ptr(1, 1) };
+    uint8_t * const p[2] = { host_ ? tok_dev_[0] : wc->part_ptr(1, 0), host_ ? tok_dev_[1] : wc->part_ptr(1, 1) };
+    if (host_ && (p[0] == nullptr || p[1] == nullptr)) {
+        return fail(err, "host vision: token_row has no device scratch (attach did not run)");
+    }
     const int32_t        d[2] = { m_->device[0], m_->device[1] };
     const int32_t        tok  = image_token;
     fn::embed::rows_args a[2];
@@ -247,6 +310,19 @@ bool vision_service::own_stream(std::string & err) {
 }
 
 bool vision_service::attach(model::model & m, std::string & err) {
+    // VISH: with the flag the class token_row() writes into is pinned host memory, while the writes it makes
+    // are cudaMemset, cudaMemcpy and device kernels. The row is rebuilt from the target's own embedding on
+    // every call, so it gets a device scratch of the same layout instead: the same bytes, in the address space
+    // the code expects. 14 KiB a card.
+    if (host_) {
+        for (int32_t c = 0; c < 2; ++c) {
+            if (!ok(cudaSetDevice(m.device[c]), "device", err) ||
+                !ok(cudaMalloc(reinterpret_cast<void **>(&tok_dev_[c]), size_t(model::vision_token_row_bytes)),
+                    "token row scratch", err)) {
+                return false;
+            }
+        }
+    }
     const model::reserved_class * dc = m.state_class("vision work (VIS1)");
     const model::reserved_class * hc = m.state_class("vision staging (VIS1)");
     lanes_                           = 0;
@@ -313,6 +389,9 @@ bool vision_service::synthetic(const image_span & s, int32_t lane, std::string &
 }
 
 bool vision_service::advance(int32_t budget, std::string & err) {
+    if (host_) {
+        return advance_host(budget, err);  // VISH: the same slice machine with no card in it
+    }
     const queued &           q  = queue_.front();
     const vision::prepared & im = *q.img;
     const int32_t            d0 = m_->device[0], d1 = m_->device[1];
@@ -365,6 +444,49 @@ bool vision_service::advance(int32_t budget, std::string & err) {
     return true;
 }
 
+// VISH: advance() without a card. The patch embedding is the patch-embed graph; a range is a graph whose input
+// is the residual the previous range ended on, which is the state the device path carries in
+// encoder::residual() and hands across the cards with begin_from_residual. The merger writes the image's rows
+// to a host vector and this copies them into the lane's device rows, on card 1's stream - the stream copy_run
+// and supplied are already ordered on - so the ordering the rest of the service relies on is unchanged. A
+// graph run blocks, so a slice is complete when this returns, as it must be: a read step is synchronous.
+bool vision_service::advance_host(int32_t budget, std::string & err) {
+    const queued & q = queue_.front();
+    // VISH (--fnfl-vision-host-cpus N): confine the thread running this slice and hand it back on the way out.
+    // Per slice, not per process: in the engine this is the queue worker that steps every other slot, and a mask
+    // left behind here would tax decode between images. OpenMP worker threads inherit this thread's mask.
+    const vision::host::core_scope aff(m_ != nullptr ? m_->vision_host_cpus : 0, host_v_.cpu_places());
+    if (aff.applied()) {
+        host_v_.observe_affinity(aff.observed());
+    }
+    int32_t        ran = 0;
+    while (ran < budget && next_ < vision::blocks) {
+        const int32_t b = next_;
+        const int32_t e = std::min(vision::blocks, b + (budget - ran));
+        if (b == 0 && !host_v_.embed(*q.img, err)) {
+            return fail(err, "host vision: patch embedding: " + err);
+        }
+        if (!host_v_.run_blocks(b, e, err)) {
+            return fail(err, "host vision: blocks " + std::to_string(b) + ".." + std::to_string(e) + ": " + err);
+        }
+        ran += e - b;
+        next_ = e;
+    }
+    if (next_ != vision::blocks) {
+        return true;  // the budget ran out inside the image; the next step continues from the residual
+    }
+    const int64_t rows = host_v_.image_token_rows();
+    host_rows_.resize(size_t(rows) * vision::out_width);
+    if (!host_v_.merge(host_rows_.data(), err)) {
+        return fail(err, "host vision: merger: " + err);
+    }
+    return ok(cudaSetDevice(m_->device[1]), "device", err) &&
+           ok(cudaMemcpyAsync(rows_[q.lane], host_rows_.data(), size_t(rows) * vision::out_width * 4,
+                              cudaMemcpyHostToDevice, st(s1_)),
+              "host vision: lane rows", err) &&
+           ok(cudaStreamSynchronize(st(s1_)), "host vision: lane rows", err);
+}
+
 bool vision_service::copy_run(int32_t lane, const image_run & u, int64_t done, std::string & err) {
     const int32_t d[2] = { m_->device[0], m_->device[1] };
     cudaStream_t  s1   = st(s1_);
@@ -415,6 +537,22 @@ bool vision_service::pending(int32_t lane) const {
 
 bool vision_service::encode_step(int32_t lane, int32_t blocks, std::string & err) {
     int32_t budget = std::max(1, blocks);
+    // VISH: prefill.cpp hands a slice INT32_MAX (or groups x layers), which is the right ask for the device
+    // encoder -- tens of milliseconds a block, on two cards, while the host idles -- and it is why a host
+    // encode logged "encoded in 1 step" with all 27 blocks in it. A read step is synchronous, and the engine
+    // paces it at ~100 ms (its own log: "budget known 99.9 ms"), so one 1080p host encode measured 27 s
+    // inside a single step and every other slot waited behind it. One block is the atomic floor here: it
+    // costs ~76 ms at 640x480 and ~1 s at 1080p, so this buys interleaving -- other slots step between
+    // blocks -- rather than making the image itself faster. Slicing one block at a time is what the service's
+    // own test certifies ("N one-block steps, the same rows bitwise"), and the range chain is bitwise equal to
+    // the whole-encoder graph in fnfl-host-vision-test. Device path unchanged, so a flag-off run is byte-identical.
+    if (host_) {
+        // VISH (--fnfl-vision-host-slice N): how many encoder blocks a host step may finish. 1 is the atomic
+        // floor and the default, i.e. what production runs today; N > 1 trades interleaving for fewer steps,
+        // which is the right trade on a single-slot box and the wrong one on a busy one. The device path is
+        // untouched either way, so a flag-off run is byte-identical.
+        budget = std::min(budget, m_ != nullptr ? m_->vision_host_slice : 1);
+    }
     while (budget > 0 && pending(lane)) {
         // the queue's front, whichever lane's (one encoder: images one after another)
         const auto    t0  = std::chrono::steady_clock::now();
@@ -425,7 +563,7 @@ bool vision_service::encode_step(int32_t lane, int32_t blocks, std::string & err
         next_ = mode_ == mode::synthetic && good ? vision::blocks : next_;
         budget -= next_ - was;
         // the slice complete before the step returns (a read step is synchronous; writers' rounds follow it)
-        for (int32_t k = 0; k < 2 && good && mode_ == mode::encoder; ++k) {
+        for (int32_t k = 0; k < 2 && good && mode_ == mode::encoder && !host_; ++k) {
             good = ok(cudaSetDevice(m_->device[k]), "device", err) &&
                    ok(cudaStreamSynchronize(st(enc_[k].stream())), "encoder slice", err);
         }
@@ -447,6 +585,11 @@ bool vision_service::encode_step(int32_t lane, int32_t blocks, std::string & err
                      "(measured: its slices' host wall time)\n",
                      q.slot, static_cast<long long>(q.span.cell), q.span.nx, q.span.ny, q.steps, q.steps > 1 ? "s" : "",
                      q.wall_s * 1e3);
+        // Once an encode has actually run confined, say so: this is the mask the thread read back from /proc
+        // under it, which is the only evidence a --fnfl-vision-host-cpus number took effect.
+        if (host_ && !host_v_.affinity_observed().empty()) {
+            std::fprintf(stderr, "FNFL vision:   host encoder affinity: %s\n", host_v_.affinity_observed().c_str());
+        }
         const queued done = queue_.front();
         queue_.pop_front();
         next_ = 0;
@@ -466,6 +609,9 @@ void vision_service::forget(int32_t lane) {
         for (int32_t k = 0; k < 2; ++k) {
             cudaSetDevice(m_->device[k]);
             cudaStreamSynchronize(st(enc_[k].stream()));
+        }
+        if (host_ && s1_ != nullptr) {  // VISH: the only stream in play is card 1's, and a lane-row copy may be on it
+            cudaStreamSynchronize(st(s1_));
         }
         next_ = 0;
     }

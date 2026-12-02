@@ -441,6 +441,11 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     }
     lp.expert_cache = cached;
     lp.kv_host = params.config.kv_host;
+    lp.vision_host = params.config.vision_host;                  // VISH: the host CPU projector encoder
+    lp.vision_host_threads = params.config.vision_host_threads;
+    lp.vision_host_slice   = params.config.vision_host_slice;   // VISH
+    lp.vision_host_cpus    = params.config.vision_host_cpus;    // VISH
+    lp.vision_host_f16     = params.config.vision_host_f16;     // VISH
     lp.n_slots = params.n_parallel; // MU1
     lp.kv_window = sv.kv_window; // ME3: --fnfl-kv-window
     lp.kv_q8 = kv_q8;            // KV8
