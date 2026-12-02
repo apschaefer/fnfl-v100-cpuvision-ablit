@@ -7,6 +7,9 @@ vision projector's encoder on the host CPU.
 `main` here tracks upstream (`v0.5.0`, `765d857`). Our work is on **`cpuvision-ablit`**, stacked on that same
 commit, so `git diff main..cpuvision-ablit` is exactly the fork.
 
+The story version — what we changed, why, what it cost, and how the abliterated weights were tested — is
+`docs/fnfl/fork-writeup.md`, written for someone who wants the reasoning before the commands.
+
 ## What is on the branch
 
 | commit | what it is |
