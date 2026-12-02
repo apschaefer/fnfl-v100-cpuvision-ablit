@@ -21,7 +21,8 @@ std::vector<int32_t> server_splice_answers(const std::vector<int32_t> &       he
                                            const std::vector<int32_t> &       next,
                                            const std::vector<server_answer> & answers,
                                            const server_answer_same &         same,
-                                           std::vector<server_splice_step> &  steps) {
+                                           std::vector<server_splice_step> &  steps,
+                                           std::vector<server_splice_shift> * shifts) {
     std::vector<int32_t> out = next;
     size_t               lcp = server_common_prefix(held, out);
     for (size_t i = 0; i < answers.size(); ++i) {
@@ -57,6 +58,11 @@ std::vector<int32_t> server_splice_answers(const std::vector<int32_t> &       he
         std::vector<int32_t> spliced(out.begin(), out.begin() + a.start);
         spliced.insert(spliced.end(), gen.begin(), gen.end());
         spliced.insert(spliced.end(), e, out.end());
+        if (shifts != nullptr) {
+            // stated against the cells `next` and `held` share, so several splices add up instead of compounding
+            shifts->push_back(
+                { i, static_cast<int64_t>(a.start), static_cast<int64_t>(spliced.size()) - static_cast<int64_t>(out.size()) });
+        }
         out        = std::move(spliced);
         lcp        = server_common_prefix(held, out, a.start);
         st.spliced = true;

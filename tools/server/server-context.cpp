@@ -1177,8 +1177,9 @@ private:
                 return false;
             }
         };
-        std::vector<server_splice_step> steps;
-        const llama_tokens              out = server_splice_answers(held, next, slot.answers, same, steps);
+        std::vector<server_splice_step>  steps;
+        std::vector<server_splice_shift> shifts;
+        const llama_tokens              out = server_splice_answers(held, next, slot.answers, same, steps, &shifts);
         for (const server_splice_step & st : steps) {
             const server_answer & a    = slot.answers[st.index];
             std::string           what = "the prompt's copy differs from it; not spliced";
@@ -1197,8 +1198,41 @@ private:
         SLT_INF(slot, "BG2: %zu of %zu recorded answers reached; the prompt (%zu -> %zu tokens) %s at %zu of %zu\n",
                 steps.size(), slot.answers.size(), next.size(), out.size(),
                 lcp_out >= held.size() ? "extends the slot" : "leaves the slot", lcp_out, held.size());
+        if (!shifts.empty() && !task.images.empty()) {
+            // task.tokens is about to be replaced by `out`, so every cell into the prompt moves with it. Each shift is
+            // stated against the ORIGINAL cell, so compare before adding and sum the deltas.
+            for (auto & im : task.images) {
+                const int64_t cell = im.first;
+                int64_t       move = 0;
+                for (const server_splice_shift & sh : shifts) {
+                    if (cell >= sh.at) {
+                        move += sh.delta;
+                    }
+                }
+                im.first = cell + move;
+            }
+            SLT_INF(slot, "BG2: %zu splice(s) moved the prompt's %zu image(s); first image now at cell %lld\n",
+                    shifts.size(), task.images.size(),
+                    task.images.empty() ? -1LL : static_cast<long long>(task.images.front().first));
+        }
         if (out != next) {
             task.tokens = server_tokens(out);
+        }
+        // issue #4's alternative guard, kept as a check rather than as a skip: skipping an answer that starts before the
+        // first image would give up the splice's prefill saving on every turn that carries an image, and a re-prefill is
+        // exactly the pool and time the checkpoint exists to save. So the saving stays, and the cells the tokenizer
+        // computed are verified against `out` here: any path that renumbers the prompt without reporting it lands in the
+        // log instead of failing later at the read's validation with "holds token N, not the image token".
+        for (const auto & im : task.images) {
+            const int64_t cell = im.first;
+            if (cell < 0 || cell >= static_cast<int64_t>(out.size()) ||
+                out[static_cast<size_t>(cell)] != fnfl_image_token()) {
+                SLT_ERR(slot, "BG2: after %zu splice(s) the prompt has %zu tokens and image %lld's cell %lld %s\n",
+                        shifts.size(), out.size(), static_cast<long long>(&im - task.images.data()),
+                        static_cast<long long>(cell),
+                        cell < 0 || cell >= static_cast<int64_t>(out.size()) ? "is past the prompt"
+                                                                             : "does not hold the image token");
+            }
         }
     }
 

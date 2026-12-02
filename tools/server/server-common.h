@@ -244,7 +244,10 @@ struct server_chat_params {
 const char * get_media_marker();
 
 // VIS1 Stage B: images a request at most (fn/vision's limits; more is a 400)
-constexpr int32_t max_request_images   = 8;
+// 16, not the reference's 8: an agent turn is one user upload plus its tool screenshots, and a client that batches
+// its tool results sends them in one request (measured on ours: 400s from pi turns carrying 9+ screenshots). The
+// request body limit below scales with this constant.
+constexpr int32_t max_request_images   = 16;
 // VIS1 Stage B: the request body limit with --mmproj (the ticket's "about 213 MB": eight 20 MB images in base64,
 // 8 x 26,666,668 bytes, plus 8 MiB for the rest of the request); without it httplib's default (100 MB) stands
 constexpr size_t  max_image_body_bytes = size_t(max_request_images) * ((20000000 + 2) / 3 * 4) + 8 * 1024 * 1024;

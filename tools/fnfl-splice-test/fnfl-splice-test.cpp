@@ -192,6 +192,51 @@ int main() {
     // no records (a new slot, or answers that did not end at end-of-generation): today's behaviour
     check("no records", held, {}, cat({ p1, a1_ren, u2, a2_gen, u3 }), cat({ p1, a1_ren, u2, a2_gen, u3 }), {});
 
+    // issue #4 Bug 2: a splice changes the prompt's length, so the absolute cells the tokenizer computed for the
+    // prompt's images go stale and the read refuses the whole request ("image 7: cell 37769 holds token 25, not the
+    // image token 248056"). The walk must report where it moved the prompt.
+    {
+        std::vector<server_splice_step>  steps;
+        std::vector<server_splice_shift> shifts;
+        const server_answer_same         same_fn = [](const tokens & gen, const tokens & ren) {
+            return text(gen) == text(ren);
+        };
+        // one answer spliced: its 4 re-rendered tokens replaced by the 3 generated ones, delta -1
+        server_splice_answers(held, cat({ p1, a1_ren, u2, a2_gen, u3 }), answers, same_fn, steps, &shifts);
+        const int64_t a1 = static_cast<int64_t>(answers[0].start);
+        const int64_t a2 = static_cast<int64_t>(answers[1].start);
+        bool          ok = shifts.size() == 1 && shifts[0].index == 0 && shifts[0].at == a1 && shifts[0].delta == -1;
+
+        // two answers spliced: the deltas add
+        shifts.clear();
+        steps.clear();
+        server_splice_answers(held, cat({ p1, a1_ren, u2, { 21, 26, 27 }, u3 }), answers, same_fn, steps, &shifts);
+        ok = ok && shifts.size() == 2 && shifts[0].delta == -1 && shifts[1].delta == -1;
+
+        // the caller's rule, checked here so a re-derivation cannot get it wrong: compare each ORIGINAL cell against
+        // each shift's `at` and sum the deltas. Writing `for (s : shifts) if (cell >= s.at) cell += s.delta;` compares
+        // an already-shifted cell against the next shift's original `at` and under-moves by one delta with two splices.
+        const auto moved = [&shifts](int64_t cell) {
+            int64_t move = 0;
+            for (const server_splice_shift & s : shifts) {
+                if (cell >= s.at) {
+                    move += s.delta;
+                }
+            }
+            return cell + move;
+        };
+        ok = ok && moved(a1 - 1) == a1 - 1 && moved(a1) == a1 - 1 && moved(a2) == a2 - 2;
+
+        // nothing spliced: no shifts
+        shifts.clear();
+        steps.clear();
+        server_splice_answers(held, cat({ held, u3 }), answers, same_fn, steps, &shifts);
+        ok = ok && shifts.empty();
+
+        std::printf("%s BG2 reports where a splice moved the prompt's images (issue #4)\n", ok ? "PASS" : "FAIL");
+        n_fail += ok ? 0 : 1;
+    }
+
     // the slot's tokens truncated inside the second answer: its record goes, the first stays
     {
         std::vector<server_answer> kept = answers;
