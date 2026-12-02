@@ -84,6 +84,39 @@ To stop the server, send it SIGTERM. Both cards should then return to 0 MiB.
   - `full` reads the whole table into RAM at startup and pins it there. That makes startup longer and needs about 27 GiB of free host memory.
   - Either way the results are the same; only timing differs.
 
+### Vision on the host CPU
+
+These are this fork's additions (see `docs/fnfl/host-vision.md` for the design, the gates and the numbers). They
+only apply when `--mmproj` is present, and every one of them defaults to what FNFL does today.
+
+- **`--fnfl-vision-host`** (default off): run the projector's encoder and merger on the host's CPU. `vision weights
+  (VIS1)` and `vision work (VIS1)` then live in pinned host memory rather than on the cards, which frees **0.740
+  GiB on card 0 and 0.837 GiB on card 1** — about 4.7 pages of a 21-page pool — before anyone sends an image. Host
+  memory is the binding constraint: on our box `MemAvailable` fell from 59.9 GiB to a low water of 9.40 GiB with
+  three slots loaded and the checkpoint books pinned.
+- **`--fnfl-vision-host-threads N`** (1 to 64, default 8): the worker threads a host encode uses.
+- **`--fnfl-vision-host-slice N`** (1 to 64, default 1): how many encoder blocks one host read step may finish. The
+  engine has a single encoder shared by all slots and it runs inside one queue-thread yield, so this is what keeps
+  other slots' rounds legal; at the default a 27-block image logs `encoded in 27 steps`.
+- **`--fnfl-vision-host-cpus N`** (0 to 64, default 0, which leaves placement alone): confine the encoding thread to
+  N cores, distinct physical cores before their SMT siblings, chosen from `/sys/devices/system/cpu/*/topology`
+  intersected with what the process is already allowed to use, and restored afterwards. Pinning buys nothing on an
+  idle box (27.1 s against 26.8 s for a 1080p encode on eight physical cores), while confining fewer cores than
+  threads costs a great deal (8.8 s against 2.0 s for a 640x480 encode at 4 cores and 8 threads) because the surplus
+  workers spin-wait on the cores they were confined to. Ask for at least as many cores as threads; the value here is
+  predictability on a busy box, not speed.
+- **`--fnfl-vision-host-weights f32|f16`** (default `f32`): the width the graphs multiply. `f16` halves the pinned
+  weight set (about 853 MiB against 1707 MiB), encodes roughly 10% faster, and measured equal-or-better parity
+  against the FP64 oracle at every geometry tested; it costs about 0.7 s more at load, and the loader reports the
+  error energy the conversion moved.
+
+The cost is latency, and only on the reads that carry an image. A 640x480 image takes about 2.03 s of host encoding
+against 42.6 ms on the cards; 1920x1088 takes about 26.8 s against a quarter of a second. While a host encode runs,
+other slots decode at 43-46 tok/s instead of 72-109, because the queue worker is inside the encode and cannot step
+them. An image is encoded only when a chunk first holds its rows — a new image-bearing turn, a restart, a compaction,
+an eviction, a checkpoint restore — never on an ordinary turn or a text-only request. CPU encoding does not make
+images cheaper to hold: 1920x1088 still bills about 2,042 prompt tokens wherever it was encoded.
+
 ### Two machines
 
 `--fnfl-split-layer K` (2 to 47; the default 0 is one machine) splits the model across two machines with two V100s each. This server runs layers 0 to K - 1. A second process, `fnfl-drive stage`, runs the rest, the output head and the draft on the other machine. Up to eight users run as two groups pipelined across the machines.
@@ -431,3 +464,7 @@ MMPROJ=/path/to/mmproj-BF16.gguf fn/tools/fnfl-serve.sh start --split
 - **The first replies are slower than later ones.** With the lazy table, the first requests read per-layer-embedding pages from disk. Either let the page cache warm up or use `--fnfl-ple-table full`.
 - **A request is refused with `not supported by FNFL`.** Remove the named field. Many clients send `presence_penalty`, `frequency_penalty` or `logprobs` only when they are configured to.
 - **A request is refused with `grammar and JSON-schema constrained output are not supported by FNFL`.** The client asked for structured output. Turn off its structured-output or JSON mode.
+
+- **`llama-server` dies at exec with `libgomp.so.1: cannot open shared object file`.** The host vision encoder links the imported ggml CPU archive, which is static but built with OpenMP. Install `libgomp1` in the runtime image.
+
+- **The load fails with `FNFL_GGML_DIR=... has no lib/libggml.a`.** Build the pinned ggml and rename its symbols first (`tools/get-ggml.sh` and the ggml stage of `docker/Dockerfile` in this fork), or leave `--fnfl-vision-host` off.
