@@ -6,7 +6,7 @@
 >
 > Start at [FORK-NOTES.md](https://github.com/apschaefer/fnfl-v100-cpuvision-ablit/blob/cpuvision-ablit/FORK-NOTES.md) for the commands, or [docs/fnfl/fork-writeup.md](https://github.com/apschaefer/fnfl-v100-cpuvision-ablit/blob/cpuvision-ablit/docs/fnfl/fork-writeup.md) for the reasoning, the measurements and the list of what is still unmeasured. The host-encoder work is also a fork diff against `v0.5.0`, and it applies cleanly on top of the two image fixes described in [issue #4](https://github.com/bitexploder/fnfl-v100/issues/4). Nothing has been merged upstream since `v0.5.0` — upstream `main` is still that one commit — so those fixes live only on this branch.
 >
-> *All of it was done on that box, through FNFL, with no frontier models involved. There is no independent audit of any of it, so mistakes may exist. It runs well for me.*
+> *All of it was done on one machine with IQ3_XXS or the ablit model referenced using FNFL. No frontier models involved. There is no independent audit of any of it, so mistakes may exist. "It runs well for me".*
 
 <p align="center">
 <img src="media/fnfl-logo.jpg" alt="FNFL logo: a mascot in a cowboy hat riding a Tesla V100 like a rocket" width="480">
