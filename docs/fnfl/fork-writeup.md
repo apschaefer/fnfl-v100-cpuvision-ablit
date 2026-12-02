@@ -138,16 +138,62 @@ of the archive, because a hand-packed tar and a `git archive` of the same commit
 `docker/ggml-pin.txt` records the commit, the tree digest, and the md5 of the exact tar these images were built
 from. `docker/docker-compose.sample.yaml` is my launch line, and `docker/.env.sample` the four variables it reads.
 
-## 4. Bugs I filed upstream
+## 4. What came from the issues page — and what did not
 
-Two image-handling bugs were fixed here first and sent upstream as
-[issue #4](https://github.com/bitexploder/fnfl-v100/issues/4): the server capped a request at 8 images *before* the
+It is worth being precise here, because the fork looks as though it is tracking upstream fixes, and it is not.
+Upstream published `v0.5.0` as a **single commit** (`git rev-list --count v0.5.0` returns 1), and `main` is still
+that commit — `765d857`, which is what the annotated tag peels to and what this fork is stacked on — with no
+releases. Nothing has been merged after the version this work starts from, so there was nothing to incorporate.
+The whole issues page has four items and one pull request, and none of them has produced an upstream commit:
+
+| issue | state upstream | what this fork does with it |
+| --- | --- | --- |
+| #1 — 2-card mode on 2x V100 (sm_70, driver 570.211.01): model loads at 262K context, then every request fails in the prompt expert path, ending in Xid 31 MMU fault and Xid 154; filed 2026-10-28 against `v0.3.0` by `llollaalloll` | open | nothing. Adjacent, not our failure: this box runs driver 580.196.07 with three slots on one machine and its kernels do not fault. It is listed because a Volta two-card reader landing here will want to know the page exists. |
+| #2 — IQ3_S support (Swift Qwen3.8-Flash-Next), submitted as a pull request by `random25252` | closed, **not merged** | nothing merged. |
+| #3 — IQ3_S findings and code, same author | open | evaluated here and deliberately not applied: IQ3_S would want about 18.5 pages against 2.9-4.8 pages of slack on these cards, and roughly 82 GB of file plus PLE against 77 GB free. |
+| #4 — two image-path bugs on `v0.5.0`: the 8-image cap is too low for agent turns, and BG2 does not move image rows when an answer replaces its prompt rows | open | **the one set of issues-page fixes this branch carries** — and because nothing has been merged upstream, the fix lives here rather than having been pulled from upstream. |
+
+The two bugs in [issue #4](https://github.com/bitexploder/fnfl-v100/issues/4) are the ones an agent stack actually
+hits. The server capped a request at 8 images *before* the
 projector's own limit was consulted, and the splice that replaces a generated answer with its re-rendered prompt
-rows did not move the image rows with them, which leaves stale image cells that the engine then reads as missing
-image data. Both are on this branch with a CPU-only regression test that runs early in the build. The second one
-finally showed itself live: 36 `N splice(s) moved the prompt's N image(s)` events in a 45-minute window, including
-one that moved an image to cell 79283 and the encoder line proving it then used cell 79283, with zero
-stale-image-cell refusals.
+rows did not move the image rows along with them, which leaves stale image cells that the engine then reads as
+missing image data. Both are on this branch with a CPU-only regression test (`fnfl-splice-test`) that the build runs
+before it links the server. The second one finally showed itself live: 36 `N splice(s) moved the prompt's N
+image(s)` events in a 45-minute window, including one that moved an image to cell 79283 and the encoder line proving
+that it then encoded the image at cell 79283, with zero stale-image-cell refusals.
+
+**Fixes that never appeared on the issues page at all.** These came out of measurement on this box, not from
+reports, and they are the "several other fixes" a glance at the branch could mistake for upstream catch-up:
+
+- `fn/borrowed/ggml/bridge.cpp` — weight tensors are memoised per encoder, keyed by data pointer, extents, type and
+  rank. The first flag-on engine run aborted after a handful of images with `ggml_new_object: not enough space in
+  the context's memory pool (needed 381248, available 380928)`, because every rebuilt range graph allocated its
+  weight tensors afresh onto a context that lives as long as the encoder. A ggml context is freed whole, so the
+  durable fix is to stop allocating them per image rather than to grow the pool and wait.
+- the same file — the encoder struct is initialised field by field and only its error buffer is `memset`, because it
+  now owns a `std::map`, and a map is not POD. Blanket-`memset`ing that struct was the other crash.
+- `fn/runtime/vision_service.cpp:554` — the host path clamps each read step to `--fnfl-vision-host-slice` blocks,
+  default one, because the engine paces a read step at roughly 100 ms and a whole 27-block graph inside one step
+  parks every other slot. `fn/vision/host_vision.cpp` raises the range-graph cache cap to 32 so the per-block graphs
+  are not rebuilt on every step.
+- `fn/vision/host_affinity.cpp` — `--fnfl-vision-host-cpus` first tried `OMP_PLACES` and `OMP_PROC_BIND`, which was
+  inert because libgomp reads its environment at library initialisation; it now confines the encoding thread with
+  `sched_setaffinity` for the duration of each encode and restores the previous mask afterwards. Reading the mask
+  back also had to stop opening `/proc/self/task` as a file — which silently yields nothing — and iterate it as a
+  directory instead.
+- `fn/vision/host_weights.cpp` — the BF16-to-F16 conversion guard was a worst-per-element relative error, which
+  rejected this projector over weights below F16's smallest normal, where relative error is not a meaningful
+  measure. It is now an aggregate relative-L2 energy check across the converted operands, with the worst single
+  movement, the count above 1e-3 and the subnormal count reported rather than demanded.
+- `common/arg.cpp` — the new help strings spell their defaults out in prose, because this fork's help printer does
+  not substitute `%d`, and the first shipped `--help` read `default: %d`.
+- `docker/Dockerfile` — three fixes that were each a failed build: the host-encoder syntax gate has to compile from
+  the tree root (`-I/work/fnfl`) or its own new include does not resolve; clearing `LLAMA_UI_ARCHIVE` is
+  load-bearing rather than tidiness; and the runtime image needs `libgomp1` because the imported CPU archive is
+  static but OpenMP-built.
+
+None of that is a claim that upstream is wrong and has agreed — they are the changes this box needed in order to run
+the feature, and they are offered in that spirit.
 
 ## 5. What is claimed but not measured
 
