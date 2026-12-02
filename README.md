@@ -1,3 +1,13 @@
+> **This fork (`apschaefer/fnfl-v100-cpuvision-ablit`) runs FNFL v0.5.0 on a two-card Tesla V100 box and adds three things.** Everything below this note is upstream's README, unchanged.
+>
+> - **`--fnfl-vision-host` puts the vision projector's encoder on the host CPU.** Its weights and work buffers move into pinned host memory, which gives back 0.740 / 0.837 GiB per card — about 4.7 pages of a 21-page KV pool, the resource that decides whether a long session can keep going after a restart or a compaction. Default off, four tuning options, and the costs are written down rather than buried: about 2.03 s per 640x480 image against 42.6 ms on the cards, about 26 s per 1080p, and neighbouring slots decode at 43-46 tok/s instead of 72-109 while a host encode runs, because the engine has one encoder shared by every slot.
+> - **It runs the abliterated checkpoint.** SC117's `Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF` (IQ3_XXS) is refused by FNFL because that release promoted all 48 `blk.N.ffn_down_shexp.weight` tensors to Q8_0, and no kernel is compiled for IQ4_NL/Q8_0 or Q2_0/Q8_0 down-pairs. `tools/ablit/` downloads it with pinned checksums, self-tests the quantisation codec, re-encodes exactly those tensors at the format the deployed profile carries per layer, and then proves from the engine which model actually loaded. (That release carries its own license on the Hub; read it.)
+> - **It ships the Dockerfile upstream does not.** `docker/Dockerfile` is the recipe these images were built from, `tools/get-ggml.sh` fetches and verifies the pinned ggml subtree it builds against, and `docker/docker-compose.sample.yaml` is the launch line we run.
+>
+> Start at [FORK-NOTES.md](https://github.com/apschaefer/fnfl-v100-cpuvision-ablit/blob/cpuvision-ablit/FORK-NOTES.md) for the commands, or [docs/fnfl/fork-writeup.md](https://github.com/apschaefer/fnfl-v100-cpuvision-ablit/blob/cpuvision-ablit/docs/fnfl/fork-writeup.md) for the reasoning, the measurements and the list of what is still unmeasured. The host-encoder work is also a fork diff against `v0.5.0`, and it applies cleanly on top of the two image fixes filed as [issue #4](https://github.com/bitexploder/fnfl-v100/issues/4).
+>
+> *All of it was done on that box, through FNFL, with no frontier models involved. There is no independent audit of any of it, so mistakes may exist. It runs well for me.*
+
 <p align="center">
 <img src="media/fnfl-logo.jpg" alt="FNFL logo: a mascot in a cowboy hat riding a Tesla V100 like a rocket" width="480">
 </p>
