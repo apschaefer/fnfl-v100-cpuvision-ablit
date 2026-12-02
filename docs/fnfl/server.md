@@ -427,9 +427,18 @@ MMPROJ=/path/to/mmproj-BF16.gguf fn/tools/fnfl-serve.sh start --split
 - Limits, each refused with status 400 and a message naming it:
   - JPEG and PNG only (GIF, WebP, HEIC and other formats are refused);
   - at most 20 MB encoded and 50 megapixels decoded an image, checked from the header before decoding, and no side over 46,000 pixels;
-  - at most 8 images a request.
+  - at most 8 images a request (this fork's `cpuvision-ablit` branch uses the projector's own limit instead — 16 with
+    `mmproj-BF16.gguf` — for the reason given just below).
 - A request body over the limit for eight full-size images is refused with 413.
 - `/completions` and token counting take text only.
+- **Fork note (`cpuvision-ablit`).** Two image-path bugs, reported upstream by **@odyssey1794** in
+  [issue #4](https://github.com/bitexploder/fnfl-v100/issues/4) — credit for finding them is theirs — are fixed on
+  this branch, and that fix is part of this branch: commit `de6f0fd`, five files `+102 / -5`, also shipped as
+  `patches/fnfl-issue4-image-fix.patch` (md5 `9a26a6d9f123f1ac151eda2b2f4feeae`). The request cap was a hard 8,
+  enforced before the projector's own limit was consulted; and when a generated answer replaced its re-rendered
+  prompt rows, the image rows did not move with them, which left stale image cells the engine then read as missing
+  image data. `fnfl-splice-test` covers the second of the two, and the build runs it before linking the server.
+  Upstream has merged nothing since `v0.5.0`, so the report is still open and the fix lives only here.
 
 ### Switches a user may set
 

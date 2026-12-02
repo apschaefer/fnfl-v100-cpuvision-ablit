@@ -153,14 +153,20 @@ The whole issues page has four items and one pull request, and none of them has 
 | #3 — IQ3_S findings and code, same author | open | evaluated here and deliberately not applied: IQ3_S would want about 18.5 pages against 2.9-4.8 pages of slack on these cards, and roughly 82 GB of file plus PLE against 77 GB free. |
 | #4 — two image-path bugs on `v0.5.0`: the 8-image cap is too low for agent turns, and BG2 does not move image rows when an answer replaces its prompt rows | open | **the one set of issues-page fixes this branch carries** — and because nothing has been merged upstream, the fix lives here rather than having been pulled from upstream. |
 
-The two bugs in [issue #4](https://github.com/bitexploder/fnfl-v100/issues/4) are the ones an agent stack actually
-hits. The server capped a request at 8 images *before* the
+**Credit for finding both of those bugs goes to @odyssey1794, who reported them upstream.** They are the ones an
+agent stack actually hits. The server capped a request at 8 images *before* the
 projector's own limit was consulted, and the splice that replaces a generated answer with its re-rendered prompt
 rows did not move the image rows along with them, which leaves stale image cells that the engine then reads as
 missing image data. Both are on this branch with a CPU-only regression test (`fnfl-splice-test`) that the build runs
 before it links the server. The second one finally showed itself live: 36 `N splice(s) moved the prompt's N
 image(s)` events in a 45-minute window, including one that moved an image to cell 79283 and the encoder line proving
 that it then encoded the image at cell 79283, with zero stale-image-cell refusals.
+
+**This branch also includes that change**, so a reader who came here for the host encoder should not miss it: commit
+`de6f0fd`, five files, `+102 / -5`, adding the `fnfl-splice-test` regression test that the build runs before it
+links the server. The same change ships as `patches/fnfl-issue4-image-fix.patch`
+(md5 `9a26a6d9f123f1ac151eda2b2f4feeae`) for anyone building from a clean `v0.5.0`, and it has been live on this
+engine in every image since `fnfl:0.5.0-steamer.2`.
 
 **Fixes that never appeared on the issues page at all.** These came out of measurement on this box, not from
 reports, and they are the "several other fixes" a glance at the branch could mistake for upstream catch-up:

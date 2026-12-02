@@ -548,7 +548,11 @@ and text-only requests pay nothing.
 
 ## Applying it, and checking a port before you touch an engine
 
-Apply the issue #4 image-path patch first if you want it too, then this one. They overlap in exactly one
+On this fork the issue #4 image fixes are already committed (`de6f0fd`, five files, `+102 / -5`), and credit for
+finding both bugs belongs to **@odyssey1794**, who reported them; the same change ships as
+`patches/fnfl-issue4-image-fix.patch` (md5 `9a26a6d9f123f1ac151eda2b2f4feeae`). These notes are host-vision alone,
+so do not read them as the whole branch. If you are assembling your own stack, apply the issue #4 image-path patch
+first if you want it too, then this one. They overlap in exactly one
 file, `tools/server/server-context.cpp`, where this patch adds its fields to the `params_base.fnfl.*` copy
 block — if you have local edits in that block, expect a context conflict rather than a clean apply. Verified
 to apply to a pristine `v0.5.0` tree and to the same tree with issue #4 already on it.

@@ -512,6 +512,11 @@ measurement than a preference.
 
 ## 10. Lineage and attachments
 
+- **Also on this branch, and not part of this patch**: the two image-path fixes for the bugs **@odyssey1794** reported
+  in [issue #4](https://github.com/bitexploder/fnfl-v100/issues/4) — commit `de6f0fd`, five files, `+102 / -5`, with
+  the `fnfl-splice-test` regression test, and shipped as `patches/fnfl-issue4-image-fix.patch`
+  (md5 `9a26a6d9f123f1ac151eda2b2f4feeae`). Credit for finding both bugs is theirs; the report is still open and
+  upstream has merged nothing since `v0.5.0`.
 - **Patch**: `fnfl-vish-host.patch` — 25 files, **+2,813 / −9**, 154,659 B, md5 `d8ab73a628938f03d1ca6a0cc9763b40`. Shares only `tools/server/server-context.cpp` with our issue #4 patch and applies cleanly on top of it.
 - **Imported ggml**: pinned snapshot `ggml-0f72a86.tgz`, md5 `4ea9f72acf765c256ca193c4d729d61a`, built CPU-only and static, all symbols prefixed, `ggml-base / ggml-cpu / ggml` linked in that order.
 - **Running on the box today**: `fnfl:0.5.0-steamer.6` (image `e25e7ff7b1c1`), flag-on, since 2026-12-01T00:24Z. It carries the switch, the clamp at one block per step and the threads flag; it does **not** carry `--fnfl-vision-host-cpus` or `--fnfl-vision-host-weights`.
